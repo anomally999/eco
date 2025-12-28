@@ -1,7 +1,5 @@
-# royal_market.py — Complete Medieval Economy & Battle Bot
-# Version: 2.0 - Stable for Render.com
-# All systems functional: Economy, Marketplace, Battle System
-
+# royal_market.py — Royal Market Economy Bot with Battle System
+# Complete medieval marketplace with economy and battle system
 import os
 import random
 import sqlite3
@@ -12,10 +10,10 @@ from datetime import timedelta, datetime as dt, timezone
 from discord.utils import utcnow
 from enum import Enum
 import asyncio
-from aiohttp import web
-import threading
+import sys
+import traceback
 
-# ========== CONFIGURATION ==========
+# ---------- ENV ----------
 load_dotenv()
 TOKEN = os.getenv("DISCORD_TOKEN")
 PREFIX = os.getenv("PREFIX", "!")
@@ -23,564 +21,90 @@ DB_NAME = "royal_market.db"
 DEBT_INTEREST_RATE = 0.02  # 2% daily
 DAYS_BEFORE_PRISON = 3
 PRISON_ROLE_NAME = "Debtor"
-PORT = int(os.environ.get("PORT", 8080))
 
-# ========== BOT SETUP ==========
-intents = discord.Intents.default()
-intents.members = True
-intents.message_content = True
-intents.guilds = True
-bot = commands.Bot(command_prefix=PREFIX, intents=intents, help_command=None)
-
-# ========== DATABASE FUNCTIONS ==========
-def init_db():
-    """Initialize all database tables"""
-    with sqlite3.connect(DB_NAME) as db:
-        # Economy tables
-        db.execute("""
-        CREATE TABLE IF NOT EXISTS economy (
-            user_id INTEGER PRIMARY KEY,
-            gold INTEGER DEFAULT 0,
-            silver INTEGER DEFAULT 0,
-            copper INTEGER DEFAULT 0,
-            debt INTEGER DEFAULT 0,
-            debt_since TEXT,
-            last_updated TEXT
-        )""")
-
-        db.execute("""
-        CREATE TABLE IF NOT EXISTS inventory (
-            user_id INTEGER,
-            item TEXT,
-            quantity INTEGER DEFAULT 1,
-            PRIMARY KEY (user_id, item)
-        )""")
-
-        db.execute("""
-        CREATE TABLE IF NOT EXISTS cooldowns (
-            user_id INTEGER PRIMARY KEY,
-            last_labour TEXT,
-            last_daily TEXT,
-            last_gamble TEXT,
-            last_slots TEXT,
-            last_coinflip TEXT,
-            last_battle TEXT,
-            last_challenge TEXT
-        )""")
-
-        db.execute("""
-        CREATE TABLE IF NOT EXISTS guild_config (
-            guild_id INTEGER PRIMARY KEY,
-            market_channel INTEGER,
-            battle_roles TEXT,
-            debt_notifications INTEGER DEFAULT 1
-        )""")
-
-        db.execute("""
-        CREATE TABLE IF NOT EXISTS battle_stats (
-            user_id INTEGER PRIMARY KEY,
-            wins INTEGER DEFAULT 0,
-            losses INTEGER DEFAULT 0,
-            draws INTEGER DEFAULT 0,
-            total_damage INTEGER DEFAULT 0,
-            duels_fought INTEGER DEFAULT 0,
-            last_duel TEXT
-        )""")
-
-        db.execute("""
-        CREATE TABLE IF NOT EXISTS active_battles (
-            battle_id TEXT PRIMARY KEY,
-            challenger_id INTEGER,
-            opponent_id INTEGER,
-            guild_id INTEGER,
-            channel_id INTEGER,
-            battle_data TEXT,
-            created_at TEXT,
-            expires_at TEXT
-        )""")
-
-        db.commit()
-        print("✅ Database initialized successfully")
-
-# ========== ECONOMY FUNCTIONS ==========
-def get_user_balance(user_id):
-    """Get user's coin balance"""
-    with sqlite3.connect(DB_NAME) as db:
-        row = db.execute(
-            "SELECT gold, silver, copper, debt, debt_since FROM economy WHERE user_id = ?",
-            (user_id,)
-        ).fetchone()
-
-        if row:
-            return {
-                "gold": row[0],
-                "silver": row[1],
-                "copper": row[2],
-                "debt": row[3],
-                "debt_since": row[4]
-            }
-        else:
-            # New user - start with 10 silver, 500 copper
-            db.execute(
-                "INSERT INTO economy (user_id, silver, copper, last_updated) VALUES (?, ?, ?, ?)",
-                (user_id, 10, 500, utcnow().isoformat())
-            )
-            db.commit()
-            return {
-                "gold": 0,
-                "silver": 10,
-                "copper": 500,
-                "debt": 0,
-                "debt_since": None
-            }
-
-def update_user_balance(user_id, gold=0, silver=0, copper=0):
-    """Update user's coin balance"""
-    balance = get_user_balance(user_id)
-
-    # Convert everything to copper for calculation
-    total_copper = (
-        (balance["gold"] + gold) * 10000 +
-        (balance["silver"] + silver) * 100 +
-        (balance["copper"] + copper)
-    )
-
-    # Handle debt if any
-    debt = balance["debt"]
-    if debt > 0 and total_copper > 0:
-        # Pay off debt first
-        if total_copper >= debt:
-            total_copper -= debt
-            debt = 0
-        else:
-            debt -= total_copper
-            total_copper = 0
-
-    # Convert back to gold/silver/copper
-    new_gold = total_copper // 10000
-    total_copper %= 10000
-    new_silver = total_copper // 100
-    new_copper = total_copper % 100
-
-    # Apply caps
-    new_gold = min(999, max(0, new_gold))
-    new_silver = min(999, max(0, new_silver))
-    new_copper = min(999, max(0, new_copper))
-
-    # Update debt if needed
-    debt_since = None if debt == 0 else (balance["debt_since"] or utcnow().isoformat())
-
-    with sqlite3.connect(DB_NAME) as db:
-        db.execute("""
-            INSERT OR REPLACE INTO economy
-            (user_id, gold, silver, copper, debt, debt_since, last_updated)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-        """, (user_id, new_gold, new_silver, new_copper, debt, debt_since, utcnow().isoformat()))
-        db.commit()
-
-    return {
-        "gold": new_gold,
-        "silver": new_silver,
-        "copper": new_copper,
-        "debt": debt,
-        "debt_since": debt_since
-    }
-
-def add_coins(user_id, gold=0, silver=0, copper=0):
-    """Add coins to user's balance"""
-    return update_user_balance(user_id, gold, silver, copper)
-
-def remove_coins(user_id, gold=0, silver=0, copper=0):
-    """Remove coins from user's balance"""
-    return update_user_balance(user_id, -gold, -silver, -copper)
-
-def transfer_coins(from_id, to_id, copper_amount):
-    """Transfer coins between users"""
-    from_balance = get_user_balance(from_id)
-
-    if from_balance["copper"] < copper_amount:
-        return False, "Insufficient funds"
-
-    # Remove from sender
-    remove_coins(from_id, copper=copper_amount)
-
-    # Add to receiver
-    add_coins(to_id, copper=copper_amount)
-
-    return True, "Transfer successful"
-
-# ========== INVENTORY FUNCTIONS ==========
-def get_inventory(user_id):
-    """Get user's inventory"""
-    with sqlite3.connect(DB_NAME) as db:
-        rows = db.execute(
-            "SELECT item, quantity FROM inventory WHERE user_id = ?",
-            (user_id,)
-        ).fetchall()
-
-        return {item: quantity for item, quantity in rows}
-
-def add_to_inventory(user_id, item_name, quantity=1):
-    """Add item to user's inventory"""
-    with sqlite3.connect(DB_NAME) as db:
-        # Check if item already exists
-        existing = db.execute(
-            "SELECT quantity FROM inventory WHERE user_id = ? AND item = ?",
-            (user_id, item_name)
-        ).fetchone()
-
-        if existing:
-            new_quantity = existing[0] + quantity
-            db.execute(
-                "UPDATE inventory SET quantity = ? WHERE user_id = ? AND item = ?",
-                (new_quantity, user_id, item_name)
-            )
-        else:
-            db.execute(
-                "INSERT INTO inventory (user_id, item, quantity) VALUES (?, ?, ?)",
-                (user_id, item_name, quantity)
-            )
-        db.commit()
-
-def remove_from_inventory(user_id, item_name, quantity=1):
-    """Remove item from user's inventory"""
-    with sqlite3.connect(DB_NAME) as db:
-        # Check if item exists and has enough quantity
-        existing = db.execute(
-            "SELECT quantity FROM inventory WHERE user_id = ? AND item = ?",
-            (user_id, item_name)
-        ).fetchone()
-
-        if not existing:
-            return False
-
-        if existing[0] < quantity:
-            return False
-
-        new_quantity = existing[0] - quantity
-
-        if new_quantity <= 0:
-            db.execute(
-                "DELETE FROM inventory WHERE user_id = ? AND item = ?",
-                (user_id, item_name)
-            )
-        else:
-            db.execute(
-                "UPDATE inventory SET quantity = ? WHERE user_id = ? AND item = ?",
-                (new_quantity, user_id, item_name)
-            )
-
-        db.commit()
-        return True
-
-def has_item(user_id, item_name, quantity=1):
-    """Check if user has item(s)"""
-    inventory = get_inventory(user_id)
-    return item_name in inventory and inventory[item_name] >= quantity
-
-# ========== COOLDOWN FUNCTIONS ==========
-def get_cooldown(user_id, action_type):
-    """Get user's cooldown for an action"""
-    with sqlite3.connect(DB_NAME) as db:
-        row = db.execute(
-            f"SELECT last_{action_type} FROM cooldowns WHERE user_id = ?",
-            (user_id,)
-        ).fetchone()
-
-        if row and row[0]:
-            return dt.fromisoformat(row[0]).replace(tzinfo=timezone.utc)
-        return None
-
-def set_cooldown(user_id, action_type):
-    """Set user's cooldown for an action"""
-    with sqlite3.connect(DB_NAME) as db:
-        db.execute(f"""
-            INSERT OR REPLACE INTO cooldowns (user_id, last_{action_type})
-            VALUES (?, ?)
-        """, (user_id, utcnow().isoformat()))
-        db.commit()
-
-def check_cooldown(user_id, action_type, cooldown_time):
-    """Check if user is on cooldown and return remaining time if so"""
-    last_time = get_cooldown(user_id, action_type)
-    if not last_time:
-        return None
-
-    elapsed = utcnow() - last_time
-    if elapsed < cooldown_time:
-        return cooldown_time - elapsed
-    return None
-
-# ========== BATTLE SYSTEM FUNCTIONS ==========
-def get_battle_roles(guild_id):
-    """Get battle roles for a guild"""
-    with sqlite3.connect(DB_NAME) as db:
-        row = db.execute(
-            "SELECT battle_roles FROM guild_config WHERE guild_id = ?",
-            (guild_id,)
-        ).fetchone()
-
-        if row and row[0]:
-            return [int(role_id) for role_id in row[0].split(",") if role_id.strip()]
-        return []
-
-def set_battle_roles(guild_id, role_ids):
-    """Set battle roles for a guild"""
-    role_str = ",".join(str(role_id) for role_id in role_ids)
-    with sqlite3.connect(DB_NAME) as db:
-        db.execute("""
-            INSERT OR REPLACE INTO guild_config (guild_id, battle_roles)
-            VALUES (?, ?)
-        """, (guild_id, role_str))
-        db.commit()
-
-def can_user_battle(user, guild):
-    """Check if user can participate in battles"""
-    battle_roles = get_battle_roles(guild.id)
-    if not battle_roles:
-        return False
-
-    user_roles = [role.id for role in user.roles]
-    return any(role_id in user_roles for role_id in battle_roles)
-
-def get_battle_hierarchy(guild):
-    """Get battle roles in hierarchical order"""
-    battle_roles = get_battle_roles(guild.id)
-    if not battle_roles:
-        return []
-
-    # Get role objects and sort by position (highest first)
-    roles = [guild.get_role(role_id) for role_id in battle_roles if guild.get_role(role_id)]
-    roles.sort(key=lambda r: r.position, reverse=True)
-    return roles
-
-def update_battle_stats(user_id, won=False, lost=False, draw=False, damage=0):
-    """Update user's battle statistics"""
-    with sqlite3.connect(DB_NAME) as db:
-        # Get current stats
-        row = db.execute(
-            "SELECT wins, losses, draws, total_damage, duels_fought FROM battle_stats WHERE user_id = ?",
-            (user_id,)
-        ).fetchone()
-
-        if row:
-            wins, losses, draws, total_damage, duels_fought = row
-            wins = wins + 1 if won else wins
-            losses = losses + 1 if lost else losses
-            draws = draws + 1 if draw else draws
-            total_damage += damage
-            duels_fought += 1
-
-            db.execute("""
-                UPDATE battle_stats
-                SET wins = ?, losses = ?, draws = ?, total_damage = ?, duels_fought = ?, last_duel = ?
-                WHERE user_id = ?
-            """, (wins, losses, draws, total_damage, duels_fought, utcnow().isoformat(), user_id))
-        else:
-            # New user stats
-            wins = 1 if won else 0
-            losses = 1 if lost else 0
-            draws = 1 if draw else 0
-            duels_fought = 1
-
-            db.execute("""
-                INSERT INTO battle_stats
-                (user_id, wins, losses, draws, total_damage, duels_fought, last_duel)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, (user_id, wins, losses, draws, damage, duels_fought, utcnow().isoformat()))
-
-        db.commit()
-
-def get_battle_stats(user_id):
-    """Get user's battle statistics"""
-    with sqlite3.connect(DB_NAME) as db:
-        row = db.execute(
-            "SELECT wins, losses, draws, total_damage, duels_fought FROM battle_stats WHERE user_id = ?",
-            (user_id,)
-        ).fetchone()
-
-        if row:
-            wins, losses, draws, total_damage, duels_fought = row
-            total_fights = wins + losses + draws
-
-            if total_fights > 0:
-                win_rate = (wins / total_fights) * 100
-                avg_damage = total_damage / total_fights
-            else:
-                win_rate = 0.0
-                avg_damage = 0.0
-
-            return {
-                "wins": wins,
-                "losses": losses,
-                "draws": draws,
-                "total_damage": total_damage,
-                "duels_fought": duels_fought,
-                "win_rate": round(win_rate, 1),
-                "avg_damage": round(avg_damage, 1),
-                "total_fights": total_fights
-            }
-
-        return {
-            "wins": 0,
-            "losses": 0,
-            "draws": 0,
-            "total_damage": 0,
-            "duels_fought": 0,
-            "win_rate": 0.0,
-            "avg_damage": 0.0,
-            "total_fights": 0
-        }
-
-# ========== MARKET ITEMS ==========
-MARKET_ITEMS = {
-    # Weapons
-    "dagger": {
-        "name": "Dagger",
-        "price": {"gold": 0, "silver": 25, "copper": 0},
-        "description": "A small, concealable blade perfect for close combat.",
-        "type": "weapon",
-        "battle_effect": "increases_dodge_chance"
-    },
-    "shortsword": {
-        "name": "Shortsword",
-        "price": {"gold": 0, "silver": 50, "copper": 0},
-        "description": "A balanced sword suitable for most combat situations.",
-        "type": "weapon",
-        "battle_effect": "balanced_damage"
-    },
-    "longbow": {
-        "name": "Longbow",
-        "price": {"gold": 0, "silver": 40, "copper": 0},
-        "description": "A yew bow capable of striking from a distance.",
-        "type": "weapon",
-        "battle_effect": "first_strike_advantage"
-    },
-    "battleaxe": {
-        "name": "Battleaxe",
-        "price": {"gold": 0, "silver": 75, "copper": 0},
-        "description": "A heavy axe that delivers devastating blows.",
-        "type": "weapon",
-        "battle_effect": "high_damage"
-    },
-    "warhammer": {
-        "name": "Warhammer",
-        "price": {"gold": 0, "silver": 65, "copper": 0},
-        "description": "A crushing weapon that can bypass armor.",
-        "type": "weapon",
-        "battle_effect": "armor_piercing"
-    },
-
-    # Armor
-    "leather_armor": {
-        "name": "Leather Armor",
-        "price": {"gold": 0, "silver": 45, "copper": 0},
-        "description": "Light leather protection for mobility.",
-        "type": "armor",
-        "battle_effect": "defense_boost"
-    },
-    "chainmail": {
-        "name": "Chainmail",
-        "price": {"gold": 0, "silver": 90, "copper": 0},
-        "description": "Interlocking metal rings for good protection.",
-        "type": "armor",
-        "battle_effect": "defense_boost"
-    },
-    "plate_armor": {
-        "name": "Plate Armor",
-        "price": {"gold": 2, "silver": 0, "copper": 0},
-        "description": "Full steel plate armor for maximum protection.",
-        "type": "armor",
-        "battle_effect": "defense_boost"
-    },
-    "shield": {
-        "name": "Shield",
-        "price": {"gold": 0, "silver": 30, "copper": 0},
-        "description": "A wooden shield with iron boss for blocking.",
-        "type": "armor",
-        "battle_effect": "block_bonus"
-    },
-
-    # Potions
-    "healing_potion": {
-        "name": "Healing Potion",
-        "price": {"gold": 0, "silver": 15, "copper": 0},
-        "description": "Restores health during battle.",
-        "type": "potion",
-        "battle_effect": "healing"
-    },
-    "mana_potion": {
-        "name": "Mana Potion",
-        "price": {"gold": 0, "silver": 20, "copper": 0},
-        "description": "Restores magical energy.",
-        "type": "potion",
-        "battle_effect": "energy_restore"
-    },
-
-    # Food & Drink
-    "bread": {
-        "name": "Bread",
-        "price": {"gold": 0, "silver": 0, "copper": 5},
-        "description": "A hearty loaf of bread.",
-        "type": "food",
-        "battle_effect": "small_heal"
-    },
-    "ale": {
-        "name": "Ale",
-        "price": {"gold": 0, "silver": 0, "copper": 12},
-        "description": "A tankard of foaming ale.",
-        "type": "drink",
-        "battle_effect": "morale_boost"
-    },
-    "cheese": {
-        "name": "Cheese",
-        "price": {"gold": 0, "silver": 0, "copper": 8},
-        "description": "A wheel of aged cheese.",
-        "type": "food",
-        "battle_effect": "stamina"
-    },
-
-    # Companions
-    "hunting_hound": {
-        "name": "Hunting Hound",
-        "price": {"gold": 0, "silver": 50, "copper": 0},
-        "description": "A loyal dog for hunting and companionship.",
-        "type": "companion",
-        "battle_effect": "companion_attack"
-    },
-    "warhorse": {
-        "name": "Warhorse",
-        "price": {"gold": 1, "silver": 0, "copper": 0},
-        "description": "A sturdy steed for battle.",
-        "type": "mount",
-        "battle_effect": "mobility_boost"
-    },
-
-    # Magic Items
-    "enchanted_ring": {
-        "name": "Enchanted Ring",
-        "price": {"gold": 5, "silver": 0, "copper": 0},
-        "description": "A magical ring with unknown powers.",
-        "type": "magic",
-        "battle_effect": "luck_boost"
-    },
-
-    # Tools
-    "lantern": {
-        "name": "Lantern",
-        "price": {"gold": 0, "silver": 8, "copper": 0},
-        "description": "An oil lantern for illumination.",
-        "type": "tool"
-    },
-    "rope": {
-        "name": "Rope",
-        "price": {"gold": 0, "silver": 2, "copper": 0},
-        "description": "50 feet of strong hemp rope.",
-        "type": "tool"
-    }
+# ---------- MEDIEVAL FLAIR ----------
+MEDIEVAL_COLORS = {
+    "gold": discord.Colour.gold(),
+    "dark_gold": discord.Colour.dark_gold(),
+    "red": discord.Colour.dark_red(),
+    "green": discord.Colour.dark_green(),
+    "blue": discord.Colour.dark_blue(),
+    "purple": discord.Colour.purple(),
+    "orange": discord.Colour.dark_orange(),
+    "teal": discord.Colour.teal(),
+    "blurple": discord.Colour.blurple(),
+    "battle": discord.Colour.dark_purple(),
 }
 
-# ========== BATTLE SYSTEM CLASSES ==========
+MEDIEVAL_PREFIXES = [
+    "Hark!",
+    "Verily,",
+    "By mine honour,",
+    "Prithee,",
+    "Forsooth,",
+    "Hear ye, hear ye!",
+    "Lo and behold,",
+    "By mine troth,",
+    "Marry,",
+    "Gadzooks!",
+    "Zounds!",
+    "By the saints,",
+    "By my halidom,",
+    "In faith,",
+    "By my beard,",
+    "By the rood,",
+    "Alack,",
+    "Alas,",
+    "Fie upon it!",
+]
+
+MEDIEVAL_SUFFIXES = [
+    "m'lord.",
+    "good sir.",
+    "fair maiden.",
+    "noble knight.",
+    "worthy peasant.",
+    "gentle soul.",
+    "brave warrior.",
+    "wise sage.",
+    "royal subject.",
+    "courtier.",
+    "squire.",
+    "yeoman.",
+    "varlet.",
+    "knave.",
+    "villager.",
+]
+
+def get_medieval_prefix():
+    return random.choice(MEDIEVAL_PREFIXES)
+
+def get_medieval_suffix():
+    return random.choice(MEDIEVAL_SUFFIXES)
+
+def medieval_embed(title="", description="", color_name="gold"):
+    """Create an embed with medieval styling"""
+    color = MEDIEVAL_COLORS.get(color_name, MEDIEVAL_COLORS["gold"])
+    embed = discord.Embed(
+        title=f"💰  {title}" if "💰" not in title and "🏪" not in title and "⚔️" not in title else title,
+        description=description,
+        colour=color
+    )
+    return embed
+
+def medieval_response(message, success=True, extra=""):
+    """Create a medieval-style response message"""
+    prefix = get_medieval_prefix()
+    suffix = get_medieval_suffix() if random.random() > 0.5 else ""
+    color = "green" if success else "red"
+
+    full_message = f"{prefix} {message} {suffix}".strip()
+    if extra:
+        full_message += f"\n\n{extra}"
+
+    return medieval_embed(description=full_message, color_name=color)
+
+# ---------- BATTLE SYSTEM ----------
 class BattleAction(Enum):
     THRUST = "thrust"
     SLASH = "slash"
@@ -589,11 +113,10 @@ class BattleAction(Enum):
     HEAL = "heal"
     FLEE = "flee"
 
-class Battle:
-    def __init__(self, challenger, opponent, ctx):
+class BattleStatus:
+    def __init__(self, challenger, opponent):
         self.challenger = challenger
         self.opponent = opponent
-        self.ctx = ctx
         self.challenger_hp = 100
         self.opponent_hp = 100
         self.challenger_defense = 0
@@ -601,1451 +124,1823 @@ class Battle:
         self.challenger_dodge = False
         self.opponent_dodge = False
         self.turn = 0  # 0 = challenger, 1 = opponent
+        self.challenger_used_items = []
+        self.opponent_used_items = []
         self.battle_log = []
-        self.message = None
-        self.view = None
-
-        # Apply item effects
-        self.apply_item_effects()
-
-    def apply_item_effects(self):
-        """Apply effects from equipped items"""
-        # Check for armor
-        for user, is_challenger in [(self.challenger, True), (self.opponent, False)]:
-            inventory = get_inventory(user.id)
-
-            if "leather_armor" in inventory:
-                if is_challenger:
-                    self.challenger_defense += 3
-                else:
-                    self.opponent_defense += 3
-
-            if "chainmail" in inventory:
-                if is_challenger:
-                    self.challenger_defense += 6
-                else:
-                    self.opponent_defense += 6
-
-            if "plate_armor" in inventory:
-                if is_challenger:
-                    self.challenger_defense += 8
-                else:
-                    self.opponent_defense += 8
 
     def add_log(self, message):
-        """Add message to battle log"""
         self.battle_log.append(message)
-        if len(self.battle_log) > 10:
-            self.battle_log.pop(0)
 
     def get_status(self):
-        """Get current battle status as string"""
-        return (
-            f"**{self.challenger.display_name}**: ❤️ {self.challenger_hp}/100 | 🛡️ {self.challenger_defense}\n"
-            f"**{self.opponent.display_name}**: ❤️ {self.opponent_hp}/100 | 🛡️ {self.opponent_defense}"
+        return (f"**{self.challenger.display_name}**: ❤️ {self.challenger_hp}/100 | 🛡️ {self.challenger_defense}\n"
+                f"**{self.opponent.display_name}**: ❤️ {self.opponent_hp}/100 | 🛡️ {self.opponent_defense}")
+
+class BattleButton(discord.ui.Button):
+    def __init__(self, action, battle_status, ctx):
+        self.action = action
+        self.battle = battle_status
+        self.ctx = ctx
+
+        emojis = {
+            BattleAction.THRUST: "⚔️",
+            BattleAction.SLASH: "🗡️",
+            BattleAction.BLOCK: "🛡️",
+            BattleAction.DODGE: "🌀",
+            BattleAction.HEAL: "❤️",
+            BattleAction.FLEE: "🏃"
+        }
+
+        labels = {
+            BattleAction.THRUST: "Thrust",
+            BattleAction.SLASH: "Slash",
+            BattleAction.BLOCK: "Block",
+            BattleAction.DODGE: "Dodge",
+            BattleAction.HEAL: "Heal",
+            BattleAction.FLEE: "Flee"
+        }
+
+        super().__init__(
+            style=discord.ButtonStyle.primary,
+            label=labels[action],
+            emoji=emojis[action],
+            custom_id=action.value
         )
 
-    def process_action(self, action, user_id):
-        """Process a battle action"""
-        is_challenger = (user_id == self.challenger.id)
-        current_player = self.challenger if is_challenger else self.opponent
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.defer()
+        
+        # Check if it's the user's turn
+        current_player = self.battle.challenger if self.battle.turn == 0 else self.battle.opponent
+        if interaction.user.id != current_player.id:
+            await interaction.followup.send(
+                "⏳ It is not thy turn to act!",
+                ephemeral=True
+            )
+            return
 
-        if action == BattleAction.HEAL:
-            # Check if player has healing potion
-            if not has_item(user_id, "healing_potion", 1):
-                return False, "You don't have a healing potion!"
+        try:
+            # Process action
+            if self.action == BattleAction.HEAL:
+                user_id = current_player.id
+                if not remove_item(user_id, "healing_potion", 1):
+                    await interaction.followup.send(
+                        "❌ Thou hast no healing potion!",
+                        ephemeral=True
+                    )
+                    return
+                    
+                heal_amount = random.randint(20, 40)
+                if self.battle.turn == 0:
+                    self.battle.challenger_hp = min(100, self.battle.challenger_hp + heal_amount)
+                    self.battle.add_log(f"**{current_player.display_name}** used a healing potion! +{heal_amount} HP")
+                    self.battle.challenger_used_items.append("healing_potion")
+                else:
+                    self.battle.opponent_hp = min(100, self.battle.opponent_hp + heal_amount)
+                    self.battle.add_log(f"**{current_player.display_name}** used a healing potion! +{heal_amount} HP")
+                    self.battle.opponent_used_items.append("healing_potion")
+                    
+            elif self.action == BattleAction.FLEE:
+                flee_chance = random.random()
+                if flee_chance > 0.5:
+                    if self.battle.turn == 0:
+                        loser = self.battle.challenger
+                        winner = self.battle.opponent
+                    else:
+                        loser = self.battle.opponent
+                        winner = self.battle.challenger
 
-            # Use healing potion
-            remove_from_inventory(user_id, "healing_potion", 1)
-            heal_amount = random.randint(20, 40)
+                    g, s, c, _, _ = get_pouch(loser.id, self.ctx)
+                    winnings = int(c * 0.1)
+                    if winnings > 0:
+                        add_coin(loser.id, 0, 0, -winnings, self.ctx)
+                        add_coin(winner.id, 0, 0, winnings, self.ctx)
 
+                    self.battle.add_log(f"**{loser.display_name}** fled in cowardice!")
+                    self.battle.add_log(f"**{winner.display_name}** claims {winnings} copper as spoils!")
+
+                    embed = medieval_embed(
+                        title="⚔️  Battle Concluded! 🏃",
+                        description=f"**{loser.display_name}** hath fled the battlefield!\n\n" +
+                                   "**Battle Log:**\n" + "\n".join(self.battle.battle_log[-5:]),
+                        color_name="battle"
+                    )
+                    embed.add_field(name="🏆 Victor", value=winner.display_name, inline=True)
+                    embed.add_field(name="💰 Spoils", value=f"{winnings} copper", inline=True)
+                    embed.set_footer(text=f"{winner.display_name} claims victory by default!")
+
+                    await interaction.message.edit(embed=embed, view=None)
+                    return
+                else:
+                    self.battle.add_log(f"**{current_player.display_name}** failed to flee!")
+            else:
+                await self.process_combat_action(current_player)
+
+            # Check if battle is over
+            if self.battle.challenger_hp <= 0 or self.battle.opponent_hp <= 0:
+                await self.end_battle(interaction)
+                return
+
+            # Switch turns
+            self.battle.turn = 1 - self.battle.turn
+
+            # Update view
+            view = BattleView(self.battle, self.ctx)
+            embed = view.get_battle_embed()
+            await interaction.message.edit(embed=embed, view=view)
+            
+        except Exception as e:
+            print(f"Error in battle callback: {e}")
+            traceback.print_exc()
+
+    async def process_combat_action(self, current_player):
+        is_challenger = (self.battle.turn == 0)
+        target = self.battle.opponent if is_challenger else self.battle.challenger
+        target_name = target.display_name
+
+        # Check if target is dodging
+        if (is_challenger and self.battle.opponent_dodge) or (not is_challenger and self.battle.challenger_dodge):
+            self.battle.add_log(f"**{target_name}** dodged the attack!")
             if is_challenger:
-                self.challenger_hp = min(100, self.challenger_hp + heal_amount)
+                self.battle.opponent_dodge = False
             else:
-                self.opponent_hp = min(100, self.opponent_hp + heal_amount)
+                self.battle.challenger_dodge = False
+            return
 
-            self.add_log(f"**{current_player.display_name}** used a healing potion! +{heal_amount} HP")
-            return True, f"Healed for {heal_amount} HP!"
+        # Calculate damage
+        if self.action == BattleAction.THRUST:
+            hit_chance = random.random()
+            if hit_chance > 0.3:
+                damage = random.randint(15, 25)
+                defense = self.battle.opponent_defense if is_challenger else self.battle.challenger_defense
+                actual_damage = max(1, damage - defense)
 
-        elif action == BattleAction.FLEE:
-            # 50% chance to flee successfully
-            if random.random() < 0.5:
-                self.add_log(f"**{current_player.display_name}** fled from battle!")
-                return "fled", "You successfully fled from battle!"
+                if is_challenger:
+                    self.battle.opponent_hp -= actual_damage
+                else:
+                    self.battle.challenger_hp -= actual_damage
+
+                self.battle.add_log(f"**{current_player.display_name}** thrust for {actual_damage} damage!")
             else:
-                self.add_log(f"**{current_player.display_name}** failed to flee!")
-                return False, "Failed to flee! The opponent blocks your escape."
+                self.battle.add_log(f"**{current_player.display_name}** missed with a thrust!")
 
-        elif action == BattleAction.BLOCK:
+        elif self.action == BattleAction.SLASH:
+            hit_chance = random.random()
+            if hit_chance > 0.2:
+                damage = random.randint(10, 20)
+                defense = self.battle.opponent_defense if is_challenger else self.battle.challenger_defense
+                actual_damage = max(1, damage - defense)
+
+                if is_challenger:
+                    self.battle.opponent_hp -= actual_damage
+                else:
+                    self.battle.challenger_hp -= actual_damage
+
+                self.battle.add_log(f"**{current_player.display_name}** slashed for {actual_damage} damage!")
+            else:
+                self.battle.add_log(f"**{current_player.display_name}** missed with a slash!")
+
+        elif self.action == BattleAction.BLOCK:
             defense_boost = random.randint(3, 7)
             if is_challenger:
-                self.challenger_defense += defense_boost
+                self.battle.challenger_defense += defense_boost
+                self.battle.add_log(f"**{current_player.display_name}** blocked! +{defense_boost} defense")
             else:
-                self.opponent_defense += defense_boost
+                self.battle.opponent_defense += defense_boost
+                self.battle.add_log(f"**{current_player.display_name}** blocked! +{defense_boost} defense")
 
-            self.add_log(f"**{current_player.display_name}** blocked! +{defense_boost} defense")
-            return True, f"Blocked successfully! +{defense_boost} defense"
-
-        elif action == BattleAction.DODGE:
+        elif self.action == BattleAction.DODGE:
             if is_challenger:
-                self.challenger_dodge = True
+                self.battle.challenger_dodge = True
             else:
-                self.opponent_dodge = True
+                self.battle.opponent_dodge = True
+            self.battle.add_log(f"**{current_player.display_name}** prepared to dodge!")
 
-            self.add_log(f"**{current_player.display_name}** is preparing to dodge!")
-            return True, "Prepared to dodge next attack!"
+    async def end_battle(self, interaction):
+        if self.battle.challenger_hp <= 0:
+            winner = self.battle.opponent
+            loser = self.battle.challenger
+        else:
+            winner = self.battle.challenger
+            loser = self.battle.opponent
 
-        elif action in [BattleAction.THRUST, BattleAction.SLASH]:
-            # Check if target is dodging
-            target_dodging = self.opponent_dodge if is_challenger else self.challenger_dodge
+        g, s, c, _, _ = get_pouch(loser.id, self.ctx)
+        winnings = int(c * 0.2)
+        if winnings > 0:
+            add_coin(loser.id, 0, 0, -winnings, self.ctx)
+            add_coin(winner.id, 0, 0, winnings, self.ctx)
 
-            if target_dodging:
-                # Reset dodge
-                if is_challenger:
-                    self.opponent_dodge = False
-                else:
-                    self.challenger_dodge = False
+        winner_damage = 100 - self.battle.opponent_hp if winner == self.battle.challenger else 100 - self.battle.challenger_hp
+        loser_damage = 100 - self.battle.challenger_hp if loser == self.battle.challenger else 100 - self.battle.opponent_hp
 
-                self.add_log(f"**{current_player.display_name}** attacked, but the opponent dodged!")
-                return True, "Attack dodged!"
+        update_battle_stats(winner.id, won=True, damage=winner_damage)
+        update_battle_stats(loser.id, won=False, damage=loser_damage)
 
-            # Calculate hit chance and damage
-            if action == BattleAction.THRUST:
-                hit_chance = 0.7  # 70%
-                min_damage = 15
-                max_damage = 25
-                action_name = "thrust"
-            else:  # SLASH
-                hit_chance = 0.8  # 80%
-                min_damage = 10
-                max_damage = 20
-                action_name = "slash"
+        self.battle.add_log(f"🏆 **{winner.display_name}** is victorious!")
+        self.battle.add_log(f"💰 **{winner.display_name}** claims {winnings} copper as spoils!")
 
-            # Check if hit lands
-            if random.random() > hit_chance:
-                self.add_log(f"**{current_player.display_name}** missed with a {action_name}!")
-                return True, f"Missed with {action_name}!"
+        embed = medieval_embed(
+            title="⚔️  Battle Concluded! 🏆",
+            description=f"**{winner.display_name}** hath triumphed over **{loser.display_name}**!\n\n" +
+                       "**Battle Log:**\n" + "\n".join(self.battle.battle_log[-5:]),
+            color_name="battle"
+        )
+        embed.add_field(name="🏆 Victor", value=winner.display_name, inline=True)
+        embed.add_field(name="🏳️ Defeated", value=loser.display_name, inline=True)
+        embed.add_field(name="💰 Spoils", value=f"{winnings} copper", inline=True)
 
-            # Calculate damage
-            base_damage = random.randint(min_damage, max_damage)
-            target_defense = self.opponent_defense if is_challenger else self.challenger_defense
-            actual_damage = max(1, base_damage - target_defense)
+        winner_inv = get_inventory(winner.id)
+        if "enchanted_ring" in winner_inv:
+            embed.add_field(name="🔮 Enchanted Ring", value="Magical aura aided thy victory!", inline=False)
+        if "warhammer" in winner_inv:
+            embed.add_field(name="⚒️ Warhammer", value="Armor-shattering blow proved decisive!", inline=False)
 
-            # Apply damage
-            if is_challenger:
-                self.opponent_hp -= actual_damage
-            else:
-                self.challenger_hp -= actual_damage
+        embed.set_footer(text=f"{winner.display_name} may challenge another noble in 1 hour")
 
-            self.add_log(f"**{current_player.display_name}** {action_name}ed for {actual_damage} damage!")
-            return True, f"Hit for {actual_damage} damage!"
-
-        return False, "Invalid action"
+        await interaction.message.edit(embed=embed, view=None)
 
 class BattleView(discord.ui.View):
-    def __init__(self, battle, user_id):
+    def __init__(self, battle_status, ctx):
         super().__init__(timeout=60)
-        self.battle = battle
-        self.user_id = user_id
+        self.battle = battle_status
+        self.ctx = ctx
+        self.update_buttons()
 
-    @discord.ui.button(label="Thrust", emoji="⚔️", style=discord.ButtonStyle.primary)
-    async def thrust_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.user.id != self.user_id:
-            await interaction.response.send_message("It's not your turn!", ephemeral=True)
-            return
+    def update_buttons(self):
+        self.clear_items()
+        
+        if self.battle.turn == 0 and self.battle.challenger.id == self.ctx.author.id or \
+           self.battle.turn == 1 and self.battle.opponent.id == self.ctx.author.id:
+            
+            user_id = self.battle.challenger.id if self.battle.turn == 0 else self.battle.opponent.id
+            inventory = get_inventory(user_id)
 
-        success, message = self.battle.process_action(BattleAction.THRUST, self.user_id)
-        await self.handle_action_result(interaction, success, message)
+            self.add_item(BattleButton(BattleAction.THRUST, self.battle, self.ctx))
+            self.add_item(BattleButton(BattleAction.SLASH, self.battle, self.ctx))
+            self.add_item(BattleButton(BattleAction.BLOCK, self.battle, self.ctx))
+            self.add_item(BattleButton(BattleAction.DODGE, self.battle, self.ctx))
 
-    @discord.ui.button(label="Slash", emoji="🗡️", style=discord.ButtonStyle.primary)
-    async def slash_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.user.id != self.user_id:
-            await interaction.response.send_message("It's not your turn!", ephemeral=True)
-            return
+            if "healing_potion" in inventory and inventory["healing_potion"] > 0:
+                self.add_item(BattleButton(BattleAction.HEAL, self.battle, self.ctx))
 
-        success, message = self.battle.process_action(BattleAction.SLASH, self.user_id)
-        await self.handle_action_result(interaction, success, message)
+            self.add_item(BattleButton(BattleAction.FLEE, self.battle, self.ctx))
 
-    @discord.ui.button(label="Block", emoji="🛡️", style=discord.ButtonStyle.secondary)
-    async def block_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.user.id != self.user_id:
-            await interaction.response.send_message("It's not your turn!", ephemeral=True)
-            return
-
-        success, message = self.battle.process_action(BattleAction.BLOCK, self.user_id)
-        await self.handle_action_result(interaction, success, message)
-
-    @discord.ui.button(label="Dodge", emoji="🌀", style=discord.ButtonStyle.secondary)
-    async def dodge_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.user.id != self.user_id:
-            await interaction.response.send_message("It's not your turn!", ephemeral=True)
-            return
-
-        success, message = self.battle.process_action(BattleAction.DODGE, self.user_id)
-        await self.handle_action_result(interaction, success, message)
-
-    @discord.ui.button(label="Heal", emoji="❤️", style=discord.ButtonStyle.success)
-    async def heal_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.user.id != self.user_id:
-            await interaction.response.send_message("It's not your turn!", ephemeral=True)
-            return
-
-        success, message = self.battle.process_action(BattleAction.HEAL, self.user_id)
-        await self.handle_action_result(interaction, success, message)
-
-    @discord.ui.button(label="Flee", emoji="🏃", style=discord.ButtonStyle.danger)
-    async def flee_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.user.id != self.user_id:
-            await interaction.response.send_message("It's not your turn!", ephemeral=True)
-            return
-
-        success, message = self.battle.process_action(BattleAction.FLEE, self.user_id)
-        await self.handle_action_result(interaction, success, message)
-
-    async def handle_action_result(self, interaction, success, message):
-        if success == "fled":
-            # Handle flee success
-            await self.end_battle(interaction, fled=True)
-            return
-
-        if not success:
-            await interaction.response.send_message(message, ephemeral=True)
-            return
-
-        # Check if battle is over
-        if self.battle.challenger_hp <= 0 or self.battle.opponent_hp <= 0:
-            await self.end_battle(interaction)
-            return
-
-        # Switch turns
-        self.battle.turn = 1 - self.battle.turn
-
-        # Update the view for next player
-        next_player_id = self.battle.challenger.id if self.battle.turn == 0 else self.battle.opponent.id
-        new_view = BattleView(self.battle, next_player_id)
-
-        # Create updated embed
-        embed = discord.Embed(
-            title="⚔️ Royal Duel ⚔️",
-            description=f"**{self.battle.challenger.display_name if self.battle.turn == 0 else self.battle.opponent.display_name}**'s turn!\n\n{self.battle.get_status()}\n\n**Recent Actions:**\n" + "\n".join(self.battle.battle_log[-3:]),
-            color=discord.Color.purple()
+    def get_battle_embed(self):
+        current_player = self.battle.challenger if self.battle.turn == 0 else self.battle.opponent
+        embed = medieval_embed(
+            title="⚔️  Royal Duel ⚔️",
+            description=f"**{current_player.display_name}**'s turn to act!\n\n" +
+                       self.battle.get_status() + "\n\n" +
+                       "**Recent Actions:**\n" + "\n".join(self.battle.battle_log[-3:]),
+            color_name="battle"
         )
-        embed.set_footer(text="Choose your action! • Turn expires in 60 seconds")
+        embed.set_footer(text=f"Use an action below! • Turn will expire in 60 seconds")
+        return embed
 
-        await interaction.response.edit_message(embed=embed, view=new_view)
+# ---------- BOT ----------
+intents = discord.Intents.default()
+intents.members = True
+intents.message_content = True
+bot = commands.Bot(command_prefix=PREFIX, intents=intents, help_command=None, case_insensitive=True)
 
-    async def end_battle(self, interaction, fled=False):
-        # Determine winner and loser
-        if fled:
-            # Player who didn't flee is winner
-            winner = self.battle.opponent if self.user_id == self.battle.challenger.id else self.battle.challenger
-            loser = self.battle.challenger if self.user_id == self.battle.challenger.id else self.battle.opponent
-            result_type = "fled"
+# ---------- ECONOMY DB ----------
+def init_db():
+    with sqlite3.connect(DB_NAME) as db:
+        db.execute("""
+        CREATE TABLE IF NOT EXISTS economy (
+            user_id INTEGER PRIMARY KEY,
+            gold INTEGER DEFAULT 0,
+            silver INTEGER DEFAULT 0,
+            copper INTEGER DEFAULT 0,
+            debt INTEGER DEFAULT 0,
+            debt_since TEXT
+        )""")
+        db.execute("""
+        CREATE TABLE IF NOT EXISTS inventory (
+            user_id INTEGER,
+            item TEXT,
+            qty INTEGER,
+            PRIMARY KEY (user_id, item)
+        )""")
+        db.execute("""
+        CREATE TABLE IF NOT EXISTS cooldowns (
+            user_id INTEGER PRIMARY KEY,
+            last_labour TEXT,
+            last_daily TEXT,
+            last_gamble TEXT,
+            last_slots TEXT,
+            last_coinflip TEXT,
+            last_battle TEXT
+        )""")
+        db.execute("""
+        CREATE TABLE IF NOT EXISTS guild_config (
+            guild_id INTEGER PRIMARY KEY,
+            market_channel INTEGER,
+            battle_roles TEXT
+        )""")
+        db.execute("""
+        CREATE TABLE IF NOT EXISTS battle_stats (
+            user_id INTEGER PRIMARY KEY,
+            wins INTEGER DEFAULT 0,
+            losses INTEGER DEFAULT 0,
+            total_damage INTEGER DEFAULT 0,
+            duels_fought INTEGER DEFAULT 0
+        )""")
+        db.commit()
+
+# ---------- ECONOMY SYSTEM ----------
+CAP_GOLD = 999
+CAP_SILVER = 999
+CAP_COPPER = 999
+
+def get_pouch(user_id, ctx=None):
+    """Get user's coin pouch with admin check"""
+    with sqlite3.connect(DB_NAME) as db:
+        row = db.execute("SELECT gold, silver, copper, debt, debt_since FROM economy WHERE user_id=?", (user_id,)).fetchone()
+        if not row:
+            db.execute("INSERT INTO economy (user_id, silver, copper) VALUES (?,?,?)", (user_id, 10, 500))
+            db.commit()
+            return 0, 10, 500, 0, None
+
+        if ctx:
+            member = ctx.guild.get_member(user_id)
+            if member and member.guild_permissions.administrator:
+                g, s, c, d, ds = row
+                target_gold = CAP_GOLD // 2
+                target_silver = CAP_SILVER // 2
+                target_copper = CAP_COPPER // 2
+
+                if g < target_gold or s < target_silver or c < target_copper:
+                    new_gold = max(g, target_gold)
+                    new_silver = max(s, target_silver)
+                    new_copper = max(c, target_copper)
+
+                    db.execute("""
+                        UPDATE economy SET gold=?, silver=?, copper=? WHERE user_id=?
+                    """, (new_gold, new_silver, new_copper, user_id))
+                    db.commit()
+                    return new_gold, new_silver, new_copper, d, ds
+
+        return row
+
+def add_coin(user_id, gold=0, silver=0, copper=0, ctx=None):
+    """Add coin to user's pouch with admin check"""
+    g, s, c, d, ds = get_pouch(user_id, ctx)
+    total_copper_added = gold * 10000 + silver * 100 + copper
+
+    if total_copper_added > 0 and d > 0:
+        pay_amount = min(d, total_copper_added)
+        d -= pay_amount
+        total_copper_added -= pay_amount
+        remaining = total_copper_added
+        gold = remaining // 10000
+        remaining %= 10000
+        silver = remaining // 100
+        copper = remaining % 100
+
+        if d == 0:
+            ds = None
+
+    g = min(CAP_GOLD, max(0, g + gold))
+    s = min(CAP_SILVER, max(0, s + silver))
+    c = min(CAP_COPPER, max(0, c + copper))
+
+    with sqlite3.connect(DB_NAME) as db:
+        db.execute("""
+            INSERT OR REPLACE INTO economy (user_id, gold, silver, copper, debt, debt_since)
+            VALUES (?,?,?,?,?,?)
+        """, (user_id, g, s, c, d, ds))
+        db.commit()
+
+def set_debt(user_id, amount):
+    """Set user's debt amount"""
+    _, _, _, _, ds = get_pouch(user_id)
+    if amount > 0 and ds is None:
+        ds = utcnow().isoformat()
+    elif amount <= 0:
+        ds = None
+    with sqlite3.connect(DB_NAME) as db:
+        db.execute("UPDATE economy SET debt=?, debt_since=? WHERE user_id=?", (amount, ds, user_id))
+        db.commit()
+
+# ---------- SEPARATE COOLDOWNS ----------
+def get_cooldown(user_id, action_type):
+    """Get user's cooldown for a specific action"""
+    with sqlite3.connect(DB_NAME) as db:
+        row = db.execute(f"SELECT last_{action_type} FROM cooldowns WHERE user_id=?", (user_id,)).fetchone()
+        if not row or not row[0]:
+            return None
+        return dt.fromisoformat(row[0]).replace(tzinfo=timezone.utc)
+
+def set_cooldown(user_id, action_type):
+    """Set user's cooldown for a specific action"""
+    with sqlite3.connect(DB_NAME) as db:
+        db.execute(f"INSERT OR REPLACE INTO cooldowns (user_id, last_{action_type}) VALUES (?,?)",
+                   (user_id, utcnow().isoformat()))
+        db.commit()
+
+# ---------- INVENTORY ----------
+def add_item(user_id, item, qty=1):
+    """Add item to user's inventory"""
+    with sqlite3.connect(DB_NAME) as db:
+        old = db.execute("SELECT qty FROM inventory WHERE user_id=? AND item=?", (user_id, item)).fetchone()
+        old_qty = old[0] if old else 0
+        db.execute("INSERT OR REPLACE INTO inventory (user_id, item, qty) VALUES (?,?,?)",
+                   (user_id, item, old_qty + qty))
+        db.commit()
+
+def remove_item(user_id, item, qty=1):
+    """Remove item from user's inventory"""
+    with sqlite3.connect(DB_NAME) as db:
+        old = db.execute("SELECT qty FROM inventory WHERE user_id=? AND item=?", (user_id, item)).fetchone()
+        if not old:
+            return False
+        old_qty = old[0]
+        if old_qty < qty:
+            return False
+        new_qty = old_qty - qty
+        if new_qty <= 0:
+            db.execute("DELETE FROM inventory WHERE user_id=? AND item=?", (user_id, item))
         else:
-            # Determine by HP
-            if self.battle.challenger_hp <= 0:
-                winner = self.battle.opponent
-                loser = self.battle.challenger
-            else:
-                winner = self.battle.challenger
-                loser = self.battle.opponent
-            result_type = "defeated"
+            db.execute("UPDATE inventory SET qty=? WHERE user_id=? AND item=?", (new_qty, user_id, item))
+        db.commit()
+        return True
 
-        # Calculate winnings (10% of loser's copper for flee, 20% for defeat)
-        loser_balance = get_user_balance(loser.id)
-        winnings_copper = int(loser_balance["copper"] * (0.1 if fled else 0.2))
+def get_inventory(user_id):
+    """Get user's entire inventory"""
+    with sqlite3.connect(DB_NAME) as db:
+        rows = db.execute("SELECT item, qty FROM inventory WHERE user_id=?", (user_id,)).fetchall()
+        return {r[0]: r[1] for r in rows} if rows else {}
 
-        if winnings_copper > 0:
-            # Transfer coins
-            remove_coins(loser.id, copper=winnings_copper)
-            add_coins(winner.id, copper=winnings_copper)
+def has_item(user_id, item, qty=1):
+    """Check if user has item(s)"""
+    with sqlite3.connect(DB_NAME) as db:
+        row = db.execute("SELECT qty FROM inventory WHERE user_id=? AND item=?", (user_id, item)).fetchone()
+        return row is not None and row[0] >= qty
 
-        # Update battle stats
-        if not fled:
-            winner_damage = 100 - self.battle.opponent_hp if winner == self.battle.challenger else 100 - self.battle.challenger_hp
-            loser_damage = 100 - winner_damage
+# ---------- BATTLE SYSTEM FUNCTIONS ----------
+def set_battle_roles_db(guild_id, role_ids):
+    """Set the battle roles for a guild"""
+    role_str = ",".join(str(rid) for rid in role_ids)
+    with sqlite3.connect(DB_NAME) as db:
+        db.execute("INSERT OR REPLACE INTO guild_config (guild_id, battle_roles) VALUES (?,?)", (guild_id, role_str))
+        db.commit()
 
-            update_battle_stats(winner.id, won=True, damage=winner_damage)
-            update_battle_stats(loser.id, lost=True, damage=loser_damage)
+def get_battle_roles_db(guild_id):
+    """Get the battle roles for a guild"""
+    with sqlite3.connect(DB_NAME) as db:
+        row = db.execute("SELECT battle_roles FROM guild_config WHERE guild_id=?", (guild_id,)).fetchone()
+        if row and row[0]:
+            return [int(rid) for rid in row[0].split(",") if rid]
+        return []
+
+def can_battle(user, guild):
+    """Check if user can battle based on roles"""
+    battle_roles = get_battle_roles_db(guild.id)
+    if not battle_roles:
+        return False
+
+    user_role_ids = [role.id for role in user.roles]
+    return any(role_id in user_role_ids for role_id in battle_roles)
+
+def get_battle_hierarchy(guild):
+    """Get battle roles in hierarchy order"""
+    battle_roles = get_battle_roles_db(guild.id)
+    if not battle_roles:
+        return []
+
+    roles = [guild.get_role(rid) for rid in battle_roles if guild.get_role(rid)]
+    roles.sort(key=lambda r: r.position, reverse=True)
+    return roles
+
+def update_battle_stats(user_id, won=False, damage=0):
+    """Update user's battle statistics"""
+    with sqlite3.connect(DB_NAME) as db:
+        row = db.execute("SELECT wins, losses, total_damage, duels_fought FROM battle_stats WHERE user_id=?", (user_id,)).fetchone()
+
+        if not row:
+            wins = 1 if won else 0
+            losses = 0 if won else 1
+            db.execute("INSERT INTO battle_stats (user_id, wins, losses, total_damage, duels_fought) VALUES (?,?,?,?,?)",
+                      (user_id, wins, losses, damage, 1))
         else:
-            update_battle_stats(winner.id, won=True, damage=0)
-            update_battle_stats(loser.id, lost=True, damage=0)
+            wins, losses, total_damage, duels_fought = row
+            wins = wins + 1 if won else wins
+            losses = losses + 1 if not won else losses
+            total_damage += damage
+            duels_fought += 1
 
-        # Create result embed
-        if fled:
-            title = "🏃 Battle Ended - Flee!"
-            description = f"**{loser.display_name}** fled from battle!\n**{winner.display_name}** claims victory!"
-        else:
-            title = "🏆 Battle Ended - Victory!"
-            description = f"**{winner.display_name}** defeated **{loser.display_name}**!"
+            db.execute("""
+                UPDATE battle_stats SET wins=?, losses=?, total_damage=?, duels_fought=?
+                WHERE user_id=?
+            """, (wins, losses, total_damage, duels_fought, user_id))
+        db.commit()
 
-        embed = discord.Embed(
-            title=title,
-            description=description,
-            color=discord.Color.gold() if fled else discord.Color.green()
+def get_battle_stats(user_id):
+    """Get user's battle statistics"""
+    with sqlite3.connect(DB_NAME) as db:
+        row = db.execute("SELECT wins, losses, total_damage, duels_fought FROM battle_stats WHERE user_id=?", (user_id,)).fetchone()
+        if row:
+            wins, losses, total_damage, duels_fought = row
+            win_rate = round((wins / duels_fought * 100) if duels_fought > 0 else 0, 1)
+            avg_damage = round(total_damage / duels_fought if duels_fought > 0 else 0, 1)
+            return {
+                "wins": wins,
+                "losses": losses,
+                "total_damage": total_damage,
+                "duels_fought": duels_fought,
+                "win_rate": win_rate,
+                "avg_damage": avg_damage
+            }
+        return {
+            "wins": 0,
+            "losses": 0,
+            "total_damage": 0,
+            "duels_fought": 0,
+            "win_rate": 0.0,
+            "avg_damage": 0.0
+        }
+
+async def apply_item_effects(challenger, opponent, battle):
+    """Apply item effects to battle"""
+    challenger_items = get_inventory(challenger.id)
+    opponent_items = get_inventory(opponent.id)
+
+    for item, qty in challenger_items.items():
+        if qty > 0 and item in ROYAL_MARKET:
+            item_data = ROYAL_MARKET[item]
+            if item_data.get("type") == "armor":
+                if item == "leather_armor":
+                    battle.challenger_defense += 3
+                elif item == "chainmail":
+                    battle.challenger_defense += 6
+                elif item == "plate_armor":
+                    battle.challenger_defense += 8
+
+    for item, qty in opponent_items.items():
+        if qty > 0 and item in ROYAL_MARKET:
+            item_data = ROYAL_MARKET[item]
+            if item_data.get("type") == "armor":
+                if item == "leather_armor":
+                    battle.opponent_defense += 3
+                elif item == "chainmail":
+                    battle.opponent_defense += 6
+                elif item == "plate_armor":
+                    battle.opponent_defense += 8
+
+# ---------- ROYAL MARKETPLACE ----------
+ROYAL_MARKET = {
+    "bread": {"price": (0, 0, 5), "desc": "A hearty loaf to fill a peasant's belly", "type": "food", "use": "Restores vigor"},
+    "ale": {"price": (0, 0, 12), "desc": "Foaming tankard of barley brew", "type": "drink", "use": "Cheers the spirit"},
+    "healing_potion": {"price": (0, 15, 0), "desc": "Restores vitality in dire times", "type": "potion", "use": "Heals 20-40 HP in battle"},
+    "dagger": {"price": (0, 25, 0), "desc": "Small blade for close encounters", "type": "weapon", "use": "Basic weapon for combat"},
+    "shortsword": {"price": (0, 50, 0), "desc": "Reliable blade for any fighter", "type": "weapon", "use": "Standard weapon"},
+    "leather_armor": {"price": (0, 45, 0), "desc": "Light protection for travelers", "type": "armor", "use": "+3 defense in battle"},
+    "chainmail": {"price": (0, 90, 0), "desc": "Interlocking metal rings", "type": "armor", "use": "+6 defense in battle"},
+    "plate_armor": {"price": (2, 0, 0), "desc": "Full steel plate of knights", "type": "armor", "use": "+8 defense in battle"},
+    "enchanted_ring": {"price": (5, 0, 0), "desc": "Magical ring with unknown powers", "type": "magic", "use": "Magical protection"},
+    "warhammer": {"price": (0, 65, 0), "desc": "Crushing weapon of knights", "type": "weapon", "use": "Heavy damage weapon"},
+    "shield": {"price": (0, 30, 0), "desc": "Wooden shield with iron boss", "type": "armor", "use": "Extra defense"},
+    "helmet": {"price": (0, 25, 0), "desc": "Steel helmet with nasal guard", "type": "armor", "use": "Head protection"},
+    "battleaxe": {"price": (0, 75, 0), "desc": "Heavy axe for strong warriors", "type": "weapon", "use": "Powerful axe"},
+    "longbow": {"price": (0, 40, 0), "desc": "Yew bow with quiver of arrows", "type": "weapon", "use": "Ranged weapon"},
+}
+
+ITEMS_PER_PAGE = 8
+
+# ---------- DEBT & PRISON ----------
+@tasks.loop(hours=24)
+async def levy_debt_interest():
+    """Apply daily interest to debts"""
+    with sqlite3.connect(DB_NAME) as db:
+        rows = db.execute("SELECT user_id, debt FROM economy WHERE debt > 0").fetchall()
+        for uid, debt in rows:
+            new_debt = int(debt * (1 + DEBT_INTEREST_RATE))
+            db.execute("UPDATE economy SET debt=? WHERE user_id=?", (new_debt, uid))
+        db.commit()
+
+    await check_prison_sentences()
+
+async def check_prison_sentences():
+    """Check for debtors who should be imprisoned"""
+    now = utcnow()
+    for guild in bot.guilds:
+        with sqlite3.connect(DB_NAME) as db:
+            rows = db.execute("SELECT user_id, debt_since FROM economy WHERE debt > 0").fetchall()
+            for uid, since_str in rows:
+                if not since_str:
+                    continue
+                since = dt.fromisoformat(since_str).replace(tzinfo=timezone.utc)
+                if (now - since).days >= DAYS_BEFORE_PRISON:
+                    member = guild.get_member(uid)
+                    if not member:
+                        continue
+                    role = discord.utils.get(guild.roles, name=PRISON_ROLE_NAME)
+                    if role and role not in member.roles:
+                        try:
+                            await member.add_roles(role)
+                            market_chan_id = get_market_channel(guild.id)
+                            if market_chan_id:
+                                chan = guild.get_channel(market_chan_id)
+                                if chan:
+                                    await chan.send(
+                                        f"⚖️  **Hear ye!** {member.display_name} hath been cast into debtor's prison "
+                                        f"for failing to settle debts to the Crown!"
+                                    )
+                        except discord.Forbidden:
+                            pass
+
+@levy_debt_interest.before_loop
+async def before_interest():
+    await bot.wait_until_ready()
+
+# ---------- MARKET CHANNEL ----------
+def set_market_channel(guild_id, channel_id):
+    """Set the market announcement channel"""
+    with sqlite3.connect(DB_NAME) as db:
+        db.execute("INSERT OR REPLACE INTO guild_config (guild_id, market_channel) VALUES (?,?)", (guild_id, channel_id))
+        db.commit()
+
+def get_market_channel(guild_id):
+    """Get the market announcement channel"""
+    with sqlite3.connect(DB_NAME) as db:
+        row = db.execute("SELECT market_channel FROM guild_config WHERE guild_id=?", (guild_id,)).fetchone()
+        return row[0] if row else None
+
+# ---------- SHOP VIEW ----------
+class MarketView(discord.ui.View):
+    def __init__(self, ctx, current_page=0):
+        super().__init__(timeout=120)
+        self.ctx = ctx
+        self.current_page = current_page
+        self.total_pages = (len(ROYAL_MARKET) + ITEMS_PER_PAGE - 1) // ITEMS_PER_PAGE
+
+    def get_page_embed(self):
+        items = list(ROYAL_MARKET.items())
+        start_idx = self.current_page * ITEMS_PER_PAGE
+        end_idx = start_idx + ITEMS_PER_PAGE
+        page_items = items[start_idx:end_idx]
+
+        embed = medieval_embed(
+            title=f"🏪  Royal Marketplace - Page {self.current_page + 1} of {self.total_pages}",
+            color_name="gold"
         )
 
-        embed.add_field(name="🏆 Victor", value=winner.display_name, inline=True)
-        embed.add_field(name="💰 Winnings", value=f"{winnings_copper} copper", inline=True)
+        for item_key, data in page_items:
+            g, s, c = data["price"]
+            price_parts = []
+            if g > 0:
+                price_parts.append(f"**{g}** gold")
+            if s > 0:
+                price_parts.append(f"**{s}** silver")
+            if c > 0:
+                price_parts.append(f"**{c}** copper")
+            price_str = ", ".join(price_parts)
 
-        if self.battle.battle_log:
+            type_icons = {
+                "weapon": "⚔️",
+                "armor": "🛡️",
+                "potion": "🧪",
+                "magic": "🔮",
+                "food": "🍞",
+                "drink": "🍺",
+                "tool": "🛠️",
+                "luxury": "💎"
+            }
+
+            icon = type_icons.get(data["type"], "📦")
+            item_name = item_key.replace('_', ' ').title()
+
             embed.add_field(
-                name="📜 Battle Log",
-                value="\n".join(self.battle.battle_log[-5:]),
+                name=f"{icon} {item_name} - {price_str}",
+                value=f"{data['desc']}\n*Use: {data['use']}*",
                 inline=False
             )
 
-        embed.set_footer(text=f"{winner.display_name} may challenge again in 1 hour")
+        embed.set_footer(text=f"Use {PREFIX}buy <item_name> to purchase • {len(ROYAL_MARKET)} total wares")
+        embed.description = "**Fine wares from across the realm!**"
 
-        await interaction.response.edit_message(embed=embed, view=None)
+        return embed
 
-    async def on_timeout(self):
-        # Handle timeout - battle expires
-        if self.battle.message:
-            embed = discord.Embed(
-                title="⚔️ Battle Expired",
-                description="The battle timed out due to inactivity.",
-                color=discord.Color.red()
-            )
-            try:
-                await self.battle.message.edit(embed=embed, view=None)
-            except:
-                pass
+    @discord.ui.button(emoji="◀️", style=discord.ButtonStyle.gray, custom_id="prev")
+    async def prev_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        if interaction.user.id != self.ctx.author.id:
+            return
 
-# ========== HELPER FUNCTIONS ==========
-def create_medieval_embed(title, description, color="gold"):
-    """Create a medieval-themed embed"""
-    colors = {
-        "gold": discord.Color.gold(),
-        "green": discord.Color.green(),
-        "red": discord.Color.red(),
-        "blue": discord.Color.blue(),
-        "purple": discord.Color.purple(),
-        "orange": discord.Color.orange(),
-        "battle": discord.Color.dark_purple()
-    }
+        self.current_page = max(0, self.current_page - 1)
+        await interaction.message.edit(embed=self.get_page_embed(), view=self)
 
-    embed = discord.Embed(
-        title=title,
-        description=description,
-        color=colors.get(color, discord.Color.gold())
-    )
+    @discord.ui.button(emoji="▶️", style=discord.ButtonStyle.gray, custom_id="next")
+    async def next_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        if interaction.user.id != self.ctx.author.id:
+            return
 
-    # Add random medieval prefix
-    prefixes = [
-        "Hark! ", "Verily, ", "By mine honour, ", "Prithee, ",
-        "Forsooth! ", "Lo and behold! ", "Hear ye! ", "Marry! "
-    ]
+        self.current_page = min(self.total_pages - 1, self.current_page + 1)
+        await interaction.message.edit(embed=self.get_page_embed(), view=self)
 
-    if random.random() > 0.5:
-        prefix = random.choice(prefixes)
-        embed.description = prefix + embed.description
-
-    return embed
-
-def format_coins(gold, silver, copper):
-    """Format coins into a readable string"""
-    parts = []
-    if gold > 0:
-        parts.append(f"{gold} gold")
-    if silver > 0:
-        parts.append(f"{silver} silver")
-    if copper > 0:
-        parts.append(f"{copper} copper")
-
-    if not parts:
-        return "0 copper"
-
-    return ", ".join(parts)
-
-# ========== BACKGROUND TASKS ==========
-@tasks.loop(hours=24)
-async def daily_debt_interest():
-    """Apply daily interest to debts"""
-    print("🔄 Applying daily debt interest...")
-
-    with sqlite3.connect(DB_NAME) as db:
-        # Get all users with debt
-        rows = db.execute(
-            "SELECT user_id, debt FROM economy WHERE debt > 0"
-        ).fetchall()
-
-        for user_id, debt in rows:
-            new_debt = int(debt * (1 + DEBT_INTEREST_RATE))
-            db.execute(
-                "UPDATE economy SET debt = ? WHERE user_id = ?",
-                (new_debt, user_id)
-            )
-
-        db.commit()
-
-    print(f"✅ Applied interest to {len(rows)} users")
-
-@daily_debt_interest.before_loop
-async def before_daily_task():
-    await bot.wait_until_ready()
-    print("✅ Daily debt interest task ready")
-
-# ========== ECONOMY COMMANDS ==========
+# ---------- ECONOMY COMMANDS ----------
 @bot.command(name="help")
 @commands.guild_only()
-async def help_command(ctx):
-    """Show all available commands"""
-    embed = create_medieval_embed(
-        "💰 Royal Marketplace & Battle System",
-        "**All available commands:**\n",
-        "gold"
+async def _help(ctx):
+    """Display marketplace commands"""
+    cmds = {
+        "labour": "Toil for coin at the royal works (1 hour cooldown)",
+        "daily": "Claim thy daily royal stipend (24 hour cooldown)",
+        "market": "Browse the royal marketplace wares",
+        "buy": "Purchase an item from the market",
+        "pouch": "Count the coin in thy purse",
+        "sack": "Check thy possessions and inventory",
+        "use": "Use an item from thy inventory",
+        "pay": "Send coin to another soul",
+        "gamble": "Wager coin at the dice game (no cooldown)",
+        "slots": "Try thy luck at the royal slots (no cooldown)",
+        "coinflip": "Heads or tails bet with fortune (no cooldown)",
+        "paydebt": "Repay debt to the Crown",
+        "setmarket": "Set the market announcement hall (Admin)",
+        "battlehelp": "Learn about the royal duel system",
+        "challenge": "Challenge a noble to combat",
+        "battlestats": "Check battle statistics",
+        "battlehierarchy": "View noble ranks",
+        "setbroles": "Set which roles can battle (Admin)"
+    }
+
+    embed = medieval_embed(
+        title="💰  Royal Marketplace Charter",
+        description="**Hark!** Here be the commands for the royal economy and duels:\n",
+        color_name="gold"
     )
 
-    # Economy Commands
+    for name, desc in cmds.items():
+        embed.add_field(name=f"**{PREFIX}{name}**", value=f"*{desc}*", inline=False)
+
     embed.add_field(
-        name="💰 ECONOMY COMMANDS",
-        value=(
-            f"`{PREFIX}labour` - Work for coins (1h cooldown)\n"
-            f"`{PREFIX}daily` - Daily coins (24h cooldown)\n"
-            f"`{PREFIX}market` - Browse marketplace\n"
-            f"`{PREFIX}buy <item>` - Purchase an item\n"
-            f"`{PREFIX}pouch [@user]` - Check coin balance\n"
-            f"`{PREFIX}sack [@user]` - Check inventory\n"
-            f"`{PREFIX}pay @user <amount>` - Send coins\n"
-            f"`{PREFIX}gamble <amount>` - Dice game\n"
-            f"`{PREFIX}slots` - Play slots (5 copper)\n"
-            f"`{PREFIX}coinflip <heads/tails> <amount>` - Coin flip\n"
-            f"`{PREFIX}paydebt <amount/all>` - Pay off debt"
-        ),
+        name="⚖️  Remember, good folk:",
+        value="• Labour: 1 hour cooldown\n• Daily: 24 hour cooldown\n• Battle: 1 hour cooldown\n• Gambling: No cooldown\n• Debt: 2% daily interest, 3 days unpaid = prison",
         inline=False
     )
 
-    # Battle Commands
-    embed.add_field(
-        name="⚔️ BATTLE COMMANDS",
-        value=(
-            f"`{PREFIX}setbroles @role1 @role2...` - Set battle roles (Admin)\n"
-            f"`{PREFIX}challenge @user` - Challenge to duel\n"
-            f"`{PREFIX}battlestats [@user]` - Check battle statistics\n"
-            f"`{PREFIX}battlehierarchy` - View battle hierarchy\n"
-            f"`{PREFIX}battlehelp` - Battle system help"
-        ),
-        inline=False
-    )
+    embed.set_footer(text=f"Royal Marketplace & Battle Arena of {ctx.guild.name}")
 
-    # Admin Commands
-    embed.add_field(
-        name="👑 ADMIN COMMANDS",
-        value=(
-            f"`{PREFIX}setmarket #channel` - Set market channel\n"
-            f"`{PREFIX}setbroles` - Configure battle roles"
-        ),
-        inline=False
-    )
-
-    embed.set_footer(text=f"Use {PREFIX} before each command • Bot prefix: {PREFIX}")
     await ctx.send(embed=embed)
 
-@bot.command(name="labour", aliases=["work", "toil"])
+@bot.command(aliases=['work', 'toil'])
 @commands.guild_only()
 async def labour(ctx):
-    """Work for coins"""
-    # Check cooldown
-    cooldown = check_cooldown(ctx.author.id, "labour", timedelta(hours=1))
-    if cooldown:
-        minutes = int(cooldown.total_seconds() // 60)
-        seconds = int(cooldown.total_seconds() % 60)
-        await ctx.send(embed=create_medieval_embed(
-            "⏳ Cooldown Active",
-            f"Thou must rest! Return in {minutes}m {seconds}s.",
-            "red"
+    """Toil for coin at the royal works (1 hour cooldown)"""
+    cd = get_cooldown(ctx.author.id, "labour")
+    if cd and utcnow() - cd < timedelta(hours=1):
+        remain = timedelta(hours=1) - (utcnow() - cd)
+        m = remain.seconds // 60
+        s = remain.seconds % 60
+        return await ctx.send(embed=medieval_response(
+            f"Thou must rest thy weary bones! Return in **{m}** minutes and **{s}** seconds.",
+            success=False
         ))
-        return
 
-    # Determine job and earnings
-    jobs = [
-        {"name": "Mining", "copper": (20, 70), "silver": (0, 5), "gold": (0, 1)},
-        {"name": "Farming", "copper": (15, 50), "silver": (0, 3), "gold": (0, 0)},
-        {"name": "Blacksmith", "copper": (25, 65), "silver": (0, 6), "gold": (0, 1)},
-        {"name": "Merchant", "copper": (30, 85), "silver": (0, 8), "gold": (0, 2)},
-        {"name": "Guard", "copper": (22, 60), "silver": (0, 5), "gold": (0, 1)}
-    ]
+    jobs = {
+        "mining": {"copper": (20, 70), "silver": (0, 5), "gold": (0, 1), "desc": "⛏️  Mining ore in the deep mines"},
+        "farming": {"copper": (15, 50), "silver": (0, 3), "gold": (0, 0), "desc": "🌾  Tilling the royal fields"},
+        "blacksmith": {"copper": (25, 65), "silver": (0, 6), "gold": (0, 1), "desc": "🔥  Forging at the royal smithy"},
+    }
 
-    job = random.choice(jobs)
-    copper = random.randint(job["copper"][0], job["copper"][1])
-    silver = random.randint(job["silver"][0], job["silver"][1])
-    gold = random.randint(job["gold"][0], job["gold"][1])
+    job_name, job_data = random.choice(list(jobs.items()))
+    copper = random.randint(job_data["copper"][0], job_data["copper"][1])
+    silver = random.randint(job_data["silver"][0], job_data["silver"][1])
+    gold = random.randint(job_data["gold"][0], job_data["gold"][1])
 
-    # Add coins
-    add_coins(ctx.author.id, gold, silver, copper)
+    add_coin(ctx.author.id, gold, silver, copper, ctx)
     set_cooldown(ctx.author.id, "labour")
 
-    # Send response
-    earnings = format_coins(gold, silver, copper)
-    embed = create_medieval_embed(
-        "🔨 Honest Labour",
-        f"**{job['name']}**\n\nThou hast earned: {earnings}",
-        "green"
+    coin_desc = []
+    if gold > 0:
+        coin_desc.append(f"**{gold}** gold piece{'s' if gold > 1 else ''}")
+    if silver > 0:
+        coin_desc.append(f"**{silver}** silver coin{'s' if silver > 1 else ''}")
+    if copper > 0:
+        coin_desc.append(f"**{copper}** copper penny{'pence' if copper > 1 else ''}")
+
+    coin_str = ", ".join(coin_desc)
+
+    embed = medieval_embed(
+        title="🔨  Honest Labour",
+        description=f"**{job_data['desc']}**\n\nThou hast earned: {coin_str}.",
+        color_name="green"
     )
+
+    if ctx.author.guild_permissions.administrator:
+        g, s, c, _, _ = get_pouch(ctx.author.id, ctx)
+        admin_status = f"👑 **Royal Administrator:** {g}/{CAP_GOLD} gold, {s}/{CAP_SILVER} silver, {c}/{CAP_COPPER} copper"
+        embed.set_footer(text=admin_status)
+    else:
+        embed.set_footer(text="Return in one hour for more work at the royal works")
+
     await ctx.send(embed=embed)
 
-@bot.command(name="daily")
+@bot.command(aliases=['stipend', 'allowance'])
 @commands.guild_only()
 async def daily(ctx):
-    """Claim daily coins"""
-    cooldown = check_cooldown(ctx.author.id, "daily", timedelta(hours=24))
-    if cooldown:
-        hours = int(cooldown.total_seconds() // 3600)
-        minutes = int((cooldown.total_seconds() % 3600) // 60)
-        await ctx.send(embed=create_medieval_embed(
-            "⏳ Cooldown Active",
-            f"Thy daily stipend refreshes in {hours}h {minutes}m.",
-            "red"
+    """Claim thy daily royal stipend (24 hour cooldown)"""
+    cd = get_cooldown(ctx.author.id, "daily")
+    if cd and utcnow() - cd < timedelta(days=1):
+        remain = timedelta(days=1) - (utcnow() - cd)
+        h = remain.seconds // 3600
+        m = (remain.seconds % 3600) // 60
+        return await ctx.send(embed=medieval_response(
+            f"Thou hast already claimed today's stipend! Return in **{h}** hours and **{m}** minutes.",
+            success=False
         ))
-        return
 
-    # Daily reward
     base_copper = 150
     bonus = random.randint(0, 75)
     total_copper = base_copper + bonus
 
-    add_coins(ctx.author.id, copper=total_copper)
+    add_coin(ctx.author.id, 0, 0, total_copper, ctx)
     set_cooldown(ctx.author.id, "daily")
 
-    embed = create_medieval_embed(
-        "🏦 Daily Stipend",
-        f"The Crown grants thee **{total_copper}** copper!\n*(Base: {base_copper} + Bonus: {bonus})*",
-        "green"
+    daily_messages = [
+        f"The Crown grants thee thy daily stipend!",
+        f"Thy loyalty is rewarded with coin!",
+        f"The royal treasury provides for its subjects!",
+    ]
+
+    embed = medieval_embed(
+        title="🏦  Daily Royal Stipend",
+        description=f"{random.choice(daily_messages)}\n\nThou receivest: **{total_copper}** copper pence.\n\n*Bonus: +{bonus} copper*",
+        color_name="green"
     )
+
+    if ctx.author.guild_permissions.administrator:
+        g, s, c, _, _ = get_pouch(ctx.author.id, ctx)
+        admin_note = f"👑 **Royal Purse:** {g}/{CAP_GOLD} gold, {s}/{CAP_SILVER} silver"
+        embed.set_footer(text=admin_note)
+    else:
+        next_daily = utcnow() + timedelta(days=1)
+        embed.set_footer(text=f"Next stipend: <t:{int(next_daily.timestamp())}:R>")
+
     await ctx.send(embed=embed)
 
-@bot.command(name="market", aliases=["shop", "store"])
+@bot.command(aliases=['shop', 'wares'])
 @commands.guild_only()
 async def market(ctx):
-    """Browse the marketplace"""
-    embed = create_medieval_embed(
-        "🏪 Royal Marketplace",
-        "**Fine wares from across the realm!**\n*Use `!buy <item_name>` to purchase*\n",
-        "gold"
-    )
+    """Browse the royal marketplace wares"""
+    view = MarketView(ctx)
+    embed = view.get_page_embed()
+    await ctx.send(embed=embed, view=view)
 
-    # Categorize items
-    categories = {
-        "⚔️ Weapons": [k for k, v in MARKET_ITEMS.items() if v["type"] == "weapon"],
-        "🛡️ Armor": [k for k, v in MARKET_ITEMS.items() if v["type"] == "armor"],
-        "🧪 Potions": [k for k, v in MARKET_ITEMS.items() if v["type"] == "potion"],
-        "🍞 Provisions": [k for k, v in MARKET_ITEMS.items() if v["type"] in ["food", "drink"]],
-        "🐕 Companions": [k for k, v in MARKET_ITEMS.items() if v["type"] in ["companion", "mount"]],
-        "🔮 Magic": [k for k, v in MARKET_ITEMS.items() if v["type"] == "magic"],
-        "🛠️ Tools": [k for k, v in MARKET_ITEMS.items() if v["type"] == "tool"]
-    }
-
-    for category, items in categories.items():
-        if items:
-            items_text = []
-            for item_key in items[:5]:  # Show first 5 items per category
-                item = MARKET_ITEMS[item_key]
-                price = format_coins(
-                    item["price"]["gold"],
-                    item["price"]["silver"],
-                    item["price"]["copper"]
-                )
-                items_text.append(f"• **{item['name']}** - {price}")
-
-            if items_text:
-                embed.add_field(
-                    name=category,
-                    value="\n".join(items_text),
-                    inline=False
-                )
-
-    embed.set_footer(text=f"Total items: {len(MARKET_ITEMS)} • Use {PREFIX}buy <item_name>")
-    await ctx.send(embed=embed)
-
-@bot.command(name="buy")
+@bot.command(aliases=['purchase', 'acquire'])
 @commands.guild_only()
 async def buy(ctx, *, item_name: str):
-    """Buy an item from the market"""
+    """Purchase an item from the market"""
     item_key = item_name.lower().replace(" ", "_")
-
-    if item_key not in MARKET_ITEMS:
-        # Try to find similar items
-        similar = [k for k in MARKET_ITEMS.keys() if item_name.lower() in k.replace("_", " ")]
+    if item_key not in ROYAL_MARKET:
+        similar = [i for i in ROYAL_MARKET.keys() if item_key in i or item_name.lower() in i.replace('_', ' ')]
         if similar:
-            suggestion = MARKET_ITEMS[similar[0]]["name"]
-            await ctx.send(embed=create_medieval_embed(
-                "❌ Item Not Found",
-                f"Didst thou mean **{suggestion}**?\nUse `{PREFIX}market` to see all wares.",
-                "red"
-            ))
+            suggestion = random.choice(similar)
+            embed = medieval_response(
+                f"I know not of '{item_name}'. Didst thou mean **{suggestion.replace('_', ' ').title()}**?",
+                success=False,
+                extra=f"Use `{PREFIX}market` to browse all wares."
+            )
         else:
-            await ctx.send(embed=create_medieval_embed(
-                "❌ Item Not Found",
-                f"No such ware as '{item_name}'.\nUse `{PREFIX}market` to see all wares.",
-                "red"
-            ))
-        return
+            embed = medieval_response(
+                f"No such ware as '{item_name}' exists in the royal market!",
+                success=False,
+                extra=f"Use `{PREFIX}market` to see what wares we offer."
+            )
+        return await ctx.send(embed=embed)
 
-    item = MARKET_ITEMS[item_key]
-    price = item["price"]
+    item_data = ROYAL_MARKET[item_key]
+    g_price, s_price, c_price = item_data["price"]
 
-    # Check if user has enough coins
-    balance = get_user_balance(ctx.author.id)
-    total_user_copper = (
-        balance["gold"] * 10000 +
-        balance["silver"] * 100 +
-        balance["copper"]
-    )
+    g, s, c, debt, _ = get_pouch(ctx.author.id, ctx)
+    total_copper = g * 10000 + s * 100 + c
+    price_copper = g_price * 10000 + s_price * 100 + c_price
 
-    total_price_copper = (
-        price["gold"] * 10000 +
-        price["silver"] * 100 +
-        price["copper"]
-    )
-
-    if total_user_copper < total_price_copper:
-        await ctx.send(embed=create_medieval_embed(
-            "❌ Insufficient Funds",
-            f"Thou needest {format_coins(**price)} for {item['name']}.\nThou hast {format_coins(**balance)}.",
-            "red"
-        ))
-        return
-
-    # Purchase item
-    remove_coins(
-        ctx.author.id,
-        price["gold"],
-        price["silver"],
-        price["copper"]
-    )
-
-    add_to_inventory(ctx.author.id, item_key)
-
-    embed = create_medieval_embed(
-        "✅ Purchase Complete!",
-        f"Thou hast purchased **{item['name']}** for {format_coins(**price)}!\n\n*{item['description']}*",
-        "green"
-    )
-
-    if "battle_effect" in item:
-        embed.add_field(
-            name="⚔️ Battle Effect",
-            value=item["battle_effect"].replace("_", " ").title(),
-            inline=False
+    if total_copper < price_copper:
+        shortfall = price_copper - total_copper
+        embed = medieval_response(
+            "Thy purse is too light for this purchase!",
+            success=False,
+            extra=f"Thou needest **{shortfall}** more copper. Labour or claim daily stipend to earn more!"
         )
+        return await ctx.send(embed=embed)
+
+    add_coin(ctx.author.id, -g_price, -s_price, -c_price, ctx)
+    add_item(ctx.author.id, item_key)
+
+    item_display = item_key.replace('_', ' ').title()
+    price_parts = []
+    if g_price > 0:
+        price_parts.append(f"**{g_price}** gold")
+    if s_price > 0:
+        price_parts.append(f"**{s_price}** silver")
+    if c_price > 0:
+        price_parts.append(f"**{c_price}** copper")
+    price_str = ", ".join(price_parts)
+
+    embed = medieval_embed(
+        title="🏪  Purchase Complete!",
+        description=f"A fine choice! The {item_display} is now thine!\n\n**Item:** {item_display}\n**Cost:** {price_str}\n**Use:** {item_data['use']}",
+        color_name="green"
+    )
+
+    g, s, c, debt, _ = get_pouch(ctx.author.id, ctx)
+    balance_desc = []
+    if g > 0:
+        balance_desc.append(f"**{g}** gold")
+    if s > 0:
+        balance_desc.append(f"**{s}** silver")
+    if c > 0:
+        balance_desc.append(f"**{c}** copper")
+
+    if balance_desc:
+        embed.add_field(name="Remaining Purse", value=", ".join(balance_desc), inline=False)
+
+    embed.set_footer(text=f"Use {PREFIX}use {item_display.lower()} to employ thy new ware")
 
     await ctx.send(embed=embed)
 
-@bot.command(name="pouch", aliases=["balance", "coins", "purse"])
+@bot.command(aliases=['purse', 'coins', 'wealth'])
 @commands.guild_only()
 async def pouch(ctx, member: discord.Member = None):
-    """Check coin balance"""
-    target = member or ctx.author
-    balance = get_user_balance(target.id)
+    """Count the coin in thy purse"""
+    member = member or ctx.author
+    g, s, c, debt, debt_since = get_pouch(member.id, ctx)
 
-    embed = create_medieval_embed(
-        f"💰 {target.display_name}'s Purse",
-        f"**Gold:** {balance['gold']}\n**Silver:** {balance['silver']}\n**Copper:** {balance['copper']}\n\n**Total Value:** {format_coins(**balance)}",
-        "gold"
+    coin_desc = []
+    if g > 0:
+        coin_desc.append(f"**{g}** gold piece{'s' if g > 1 else ''}")
+    if s > 0:
+        coin_desc.append(f"**{s}** silver coin{'s' if s > 1 else ''}")
+    if c > 0:
+        coin_desc.append(f"**{c}** copper penny{'pence' if c > 1 else ''}")
+
+    if not coin_desc:
+        coin_desc = ["**naught but dust and dreams**"]
+
+    total_value = g * 10000 + s * 100 + c
+
+    embed = medieval_embed(
+        title=f"💰  Purse of {member.display_name}",
+        description=f"**Contents:** {', '.join(coin_desc)}\n\n**Total Value:** **{total_value:,}** copper pence",
+        color_name="gold"
     )
 
-    if balance["debt"] > 0:
+    if debt > 0:
         embed.add_field(
-            name="⚖️ Debt to the Crown",
-            value=f"{balance['debt']} copper\n*Interest: {DEBT_INTEREST_RATE*100}% daily*",
+            name="⚖️  Debt to the Crown",
+            value=f"**{debt:,}** copper\n*Interest: {DEBT_INTEREST_RATE*100}% daily*\n*Prison in: {DAYS_BEFORE_PRISON} days unpaid*",
             inline=False
         )
 
+        if debt_since:
+            since = dt.fromisoformat(debt_since).replace(tzinfo=timezone.utc)
+            days_in_debt = (utcnow() - since).days
+            embed.add_field(
+                name="📅  Days in Debt",
+                value=f"**{days_in_debt}** day{'s' if days_in_debt != 1 else ''}",
+                inline=True
+            )
+
+    capacity = f"**{g}/{CAP_GOLD}** gold • **{s}/{CAP_SILVER}** silver • **{c}/{CAP_COPPER}** copper"
+    embed.add_field(name="📊  Purse Capacity", value=capacity, inline=False)
+
+    if member.guild_permissions.administrator:
+        embed.set_footer(text="👑 Royal Administrator • Purse fortified by 50%")
+    else:
+        embed.set_footer(text=f"Use {PREFIX}labour or {PREFIX}daily to earn coin")
+
     await ctx.send(embed=embed)
 
-@bot.command(name="sack", aliases=["inventory", "inv", "bag"])
+@bot.command(aliases=['inventory', 'possessions', 'bag'])
 @commands.guild_only()
 async def sack(ctx, member: discord.Member = None):
-    """Check inventory"""
-    target = member or ctx.author
-    inventory = get_inventory(target.id)
+    """Check thy possessions and inventory"""
+    member = member or ctx.author
+    inventory = get_inventory(member.id)
 
     if not inventory:
-        embed = create_medieval_embed(
-            f"🎒 {target.display_name}'s Inventory",
-            "Thy sack is empty as a beggar's bowl!\nVisit the market with `!market`",
-            "blue"
+        embed = medieval_response(
+            "Thy sack is empty as a beggar's bowl!",
+            success=False,
+            extra=f"Visit the {PREFIX}market to purchase wares."
         )
-    else:
-        # Categorize items
-        categories = {}
-        for item_key, quantity in inventory.items():
-            if item_key in MARKET_ITEMS:
-                item_type = MARKET_ITEMS[item_key]["type"]
-                if item_type not in categories:
-                    categories[item_type] = []
-                categories[item_type].append(f"• {MARKET_ITEMS[item_key]['name']} (x{quantity})")
+        return await ctx.send(embed=embed)
 
-        description = f"**Total Items:** {sum(inventory.values())}\n**Unique Items:** {len(inventory)}\n\n"
+    total_items = sum(inventory.values())
 
-        for category, items in categories.items():
-            description += f"**{category.title()}:**\n" + "\n".join(items[:10]) + "\n\n"
-            if len(items) > 10:
-                description += f"... and {len(items) - 10} more\n\n"
-
-        embed = create_medieval_embed(
-            f"🎒 {target.display_name}'s Inventory",
-            description,
-            "blue"
-        )
-
-    await ctx.send(embed=embed)
-
-@bot.command(name="pay")
-@commands.guild_only()
-async def pay(ctx, member: discord.Member, amount: int):
-    """Pay coins to another user"""
-    if member.bot:
-        await ctx.send(embed=create_medieval_embed(
-            "❌ Invalid Target",
-            "Thou cannot pay automatons!",
-            "red"
-        ))
-        return
-
-    if member.id == ctx.author.id:
-        await ctx.send(embed=create_medieval_embed(
-            "❌ Invalid Target",
-            "Thou cannot pay thyself!",
-            "red"
-        ))
-        return
-
-    if amount <= 0:
-        await ctx.send(embed=create_medieval_embed(
-            "❌ Invalid Amount",
-            "Amount must be positive!",
-            "red"
-        ))
-        return
-
-    success, message = transfer_coins(ctx.author.id, member.id, amount)
-
-    if success:
-        embed = create_medieval_embed(
-            "✅ Payment Sent",
-            f"Thou hast paid **{amount}** copper to {member.display_name}!",
-            "green"
-        )
-    else:
-        embed = create_medieval_embed(
-            "❌ Payment Failed",
-            message,
-            "red"
-        )
-
-    await ctx.send(embed=embed)
-
-@bot.command(name="gamble")
-@commands.guild_only()
-async def gamble(ctx, amount: int = 10):
-    """Gamble with dice"""
-    if amount <= 0:
-        await ctx.send(embed=create_medieval_embed(
-            "❌ Invalid Bet",
-            "Bet must be positive!",
-            "red"
-        ))
-        return
-
-    balance = get_user_balance(ctx.author.id)
-    if balance["copper"] < amount:
-        await ctx.send(embed=create_medieval_embed(
-            "❌ Insufficient Funds",
-            f"Thou needest {amount} copper but hast only {balance['copper']}!",
-            "red"
-        ))
-        return
-
-    # Roll dice
-    player_roll = random.randint(1, 12)
-    house_roll = random.randint(1, 12)
-
-    if player_roll > house_roll:
-        # Win
-        add_coins(ctx.author.id, copper=amount)
-        result = f"**Victory!** Thou gainest {amount} copper!"
-        color = "green"
-    elif player_roll < house_roll:
-        # Lose
-        remove_coins(ctx.author.id, copper=amount)
-        result = f"**Defeat!** Thou losest {amount} copper."
-        color = "red"
-    else:
-        # Tie
-        result = "**Standoff!** Thy coin is returned."
-        color = "gold"
-
-    embed = create_medieval_embed(
-        "🎲 Dice Game",
-        f"Thy roll: **{player_roll}**\nHouse roll: **{house_roll}**\n\n{result}",
-        color
+    embed = medieval_embed(
+        title=f"🎒  Sack of {member.display_name}",
+        description=f"**Total Items:** {total_items}\n**Unique Wares:** {len(inventory)}",
+        color_name="blue"
     )
+
+    categories = {
+        "⚔️  Weapons": {k:v for k,v in inventory.items() if ROYAL_MARKET.get(k, {}).get("type") == "weapon"},
+        "🛡️  Armor": {k:v for k,v in inventory.items() if ROYAL_MARKET.get(k, {}).get("type") == "armor"},
+        "🔮  Magic": {k:v for k,v in inventory.items() if ROYAL_MARKET.get(k, {}).get("type") == "magic"},
+        "🧪  Potions": {k:v for k,v in inventory.items() if ROYAL_MARKET.get(k, {}).get("type") == "potion"},
+        "🍞  Provisions": {k:v for k,v in inventory.items() if ROYAL_MARKET.get(k, {}).get("type") in ["food", "drink"]},
+    }
+
+    for category_name, items in categories.items():
+        if items:
+            items_list = "\n".join([f"• {k.replace('_', ' ').title()}: **{v}**" for k, v in items.items()])
+            embed.add_field(name=category_name, value=items_list, inline=False)
+
+    if member.guild_permissions.administrator:
+        embed.set_footer(text="👑 Royal Administrator's Possessions")
+    elif total_items > 20:
+        embed.set_footer(text="A well-stocked adventurer indeed!")
+    else:
+        embed.set_footer(text="More room for treasures and trinkets!")
+
     await ctx.send(embed=embed)
 
-@bot.command(name="slots")
+@bot.command(aliases=['employ', 'consume', 'drink', 'eat', 'equip'])
 @commands.guild_only()
-async def slots(ctx):
-    """Play the slot machine"""
-    cost = 5
-    balance = get_user_balance(ctx.author.id)
+async def use(ctx, *, item_name: str):
+    """Use an item from thy inventory"""
+    item_key = item_name.lower().replace(" ", "_")
 
-    if balance["copper"] < cost:
-        await ctx.send(embed=create_medieval_embed(
-            "❌ Insufficient Funds",
-            f"Thou needest {cost} copper to play!",
-            "red"
-        ))
-        return
+    if not has_item(ctx.author.id, item_key):
+        embed = medieval_response(
+            f"Thou dost not possess '{item_name}' in thy sack!",
+            success=False,
+            extra=f"Use {PREFIX}sack to check thy possessions."
+        )
+        return await ctx.send(embed=embed)
 
-    remove_coins(ctx.author.id, copper=cost)
+    item_data = ROYAL_MARKET.get(item_key, {})
+    item_display = item_key.replace('_', ' ').title()
+    item_type = item_data.get("type", "misc")
+    effect = item_data.get("use", "Mystical effect")
 
-    # Generate slots
-    symbols = ["🍒", "⭐", "🔔", "👑", "💎", "⚔️", "🛡️"]
-    slots_result = [random.choice(symbols) for _ in range(3)]
+    use_messages = {
+        "food": [f"Thou consumest the {item_display}. {effect}!"],
+        "drink": [f"Thou drinkest the {item_display}. {effect}!"],
+        "potion": [f"Thou drinkest the {item_display}. {effect}!"],
+        "weapon": [f"Thou wieldest the {item_display}. {effect}!"],
+        "armor": [f"Thou donnest the {item_display}. {effect}!"],
+        "magic": [f"Thou channelest the {item_display}'s power. {effect}!"],
+    }
 
-    # Check win
-    if slots_result[0] == slots_result[1] == slots_result[2]:
-        # Jackpot - all three match
-        if slots_result[0] == "💎":
-            win = 200
-            message = "**DIAMOND JACKPOT!** 💎"
+    messages = use_messages.get(item_type, [f"Thou usest the {item_display}. {effect}!"])
+    message = random.choice(messages)
+
+    if item_type in ["food", "drink", "potion"]:
+        remove_item(ctx.author.id, item_key, 1)
+        message += "\n\n*The item is consumed.*"
+
+    embed = medieval_embed(
+        title=f"✨  Using {item_display}",
+        description=message,
+        color_name="purple"
+    )
+
+    if item_type in ["food", "drink", "potion"]:
+        remaining = get_inventory(ctx.author.id).get(item_key, 0)
+        if remaining > 0:
+            embed.add_field(name="Remaining", value=f"**{remaining}** left in thy sack", inline=False)
         else:
-            win = 40
-            message = "**THREE OF A KIND!**"
-    elif slots_result[0] == slots_result[1] or slots_result[1] == slots_result[2]:
-        # Pair
-        win = 10
-        message = "**PAIR WIN!**"
-    else:
-        # No win
-        win = 0
-        message = "**NO WIN**"
+            embed.set_footer(text="Thou hast no more of this item")
 
-    if win > 0:
-        add_coins(ctx.author.id, copper=win)
-        result = f"Thou hast won **{win}** copper!"
-        color = "green"
-        net = win - cost
-        if net > 0:
-            result += f" (Net: +{net})"
-    else:
-        result = f"Thou hast lost **{cost}** copper."
-        color = "red"
-
-    embed = create_medieval_embed(
-        "🎰 Royal Slots",
-        f"[ {slots_result[0]} | {slots_result[1]} | {slots_result[2]} ]\n\n{message}\n{result}",
-        color
-    )
     await ctx.send(embed=embed)
 
-@bot.command(name="coinflip")
+@bot.command(aliases=['send', 'give', 'transfer'])
 @commands.guild_only()
-async def coinflip(ctx, choice: str, amount: int = 10):
-    """Flip a coin for bets"""
-    if choice.lower() not in ["heads", "tails", "h", "t"]:
-        await ctx.send(embed=create_medieval_embed(
-            "❌ Invalid Choice",
-            "Usage: `!coinflip <heads/tails> <amount>`",
-            "red"
-        ))
-        return
+async def pay(ctx, member: discord.Member, amount: str, *, note: str = ""):
+    """Send coin to another soul"""
+    if member == ctx.author:
+        embed = medieval_response("Thou cannot pay coin to thyself! That would be wizardry!", success=False)
+        return await ctx.send(embed=embed)
 
-    if amount <= 0:
-        await ctx.send(embed=create_medieval_embed(
-            "❌ Invalid Bet",
-            "Bet must be positive!",
-            "red"
-        ))
-        return
-
-    balance = get_user_balance(ctx.author.id)
-    if balance["copper"] < amount:
-        await ctx.send(embed=create_medieval_embed(
-            "❌ Insufficient Funds",
-            f"Thou needest {amount} copper but hast only {balance['copper']}!",
-            "red"
-        ))
-        return
-
-    # Flip coin
-    result = random.choice(["heads", "tails"])
-    player_choice = "heads" if choice.lower() in ["heads", "h"] else "tails"
-
-    if player_choice == result:
-        # Win
-        add_coins(ctx.author.id, copper=amount)
-        outcome = "**VICTORY!** 🏆"
-        win_lose = f"Thou gainest **{amount}** copper!"
-        color = "green"
-    else:
-        # Lose
-        remove_coins(ctx.author.id, copper=amount)
-        outcome = "**DEFEAT!** 💀"
-        win_lose = f"Thou losest **{amount}** copper."
-        color = "red"
-
-    embed = create_medieval_embed(
-        f"🪙 {outcome}",
-        f"Thy choice: **{player_choice}**\nCoin landed: **{result}**\n\n{win_lose}",
-        color
-    )
-    await ctx.send(embed=embed)
-
-@bot.command(name="paydebt")
-@commands.guild_only()
-async def paydebt(ctx, amount: str = "all"):
-    """Pay off debt"""
-    balance = get_user_balance(ctx.author.id)
-
-    if balance["debt"] <= 0:
-        await ctx.send(embed=create_medieval_embed(
-            "✅ No Debt",
-            "Thou hast no debt to the Crown!",
-            "green"
-        ))
-        return
+    if member.bot:
+        embed = medieval_response("Thou cannot pay coin to automatons or spirits!", success=False)
+        return await ctx.send(embed=embed)
 
     try:
-        if amount.lower() == "all":
-            pay_amount = min(balance["debt"], balance["copper"])
+        if amount.lower() in ["all", "max"]:
+            g, s, c, debt, _ = get_pouch(ctx.author.id, ctx)
+            pay_amount = c
+            amount_desc = "all thy copper"
+        else:
+            pay_amount = int(amount)
+            amount_desc = f"**{pay_amount}** copper"
+
+        if pay_amount <= 0:
+            return await ctx.send(embed=medieval_response("Thou must send a positive amount of coin!", success=False))
+
+        g, s, c, debt, _ = get_pouch(ctx.author.id, ctx)
+        if pay_amount > c:
+            return await ctx.send(embed=medieval_response(
+                f"Thou hast only **{c}** copper, but wishest to send **{pay_amount}**!",
+                success=False
+            ))
+
+        add_coin(ctx.author.id, 0, 0, -pay_amount, ctx)
+        add_coin(member.id, 0, 0, pay_amount, ctx)
+
+        embed = medieval_embed(
+            title="💰  Royal Payment",
+            description=f"Thou hast paid {amount_desc} to {member.display_name}!",
+            color_name="green"
+        )
+
+        if note:
+            embed.add_field(name="📝  Note", value=note, inline=False)
+
+        g, s, c, debt, _ = get_pouch(ctx.author.id, ctx)
+        remaining_desc = []
+        if g > 0:
+            remaining_desc.append(f"**{g}** gold")
+        if s > 0:
+            remaining_desc.append(f"**{s}** silver")
+        if c > 0:
+            remaining_desc.append(f"**{c}** copper")
+
+        if remaining_desc:
+            embed.add_field(name="Thy Remaining Purse", value=", ".join(remaining_desc), inline=False)
+
+        if member.guild_permissions.administrator:
+            embed.set_footer(text=f"👑 Paid to Royal Administrator • {member.display_name}")
+        else:
+            embed.set_footer(text=f"Payment recorded in royal ledgers")
+
+        await ctx.send(embed=embed)
+
+        try:
+            dm_embed = medieval_embed(
+                title="💰  Coin Received!",
+                description=f"**{ctx.author.display_name}** hath paid thee {amount_desc} in **{ctx.guild.name}**!",
+                color_name="green"
+            )
+
+            if note:
+                dm_embed.add_field(name="📝  Note", value=note, inline=False)
+
+            await member.send(embed=dm_embed)
+        except:
+            pass
+
+    except ValueError:
+        embed = medieval_embed(
+            title="💰  Payment Format",
+            description=f"**Usage:** `{PREFIX}pay @user <amount> [note]`\n\n**Examples:**\n`{PREFIX}pay @friend 100` - Pay 100 copper\n`{PREFIX}pay @merchant all` - Pay all thy copper",
+            color_name="orange"
+        )
+        embed.set_footer(text="Use a number for copper or 'all' for all thy copper")
+        await ctx.send(embed=embed)
+
+@bot.command(aliases=['dice', 'wager'])
+@commands.guild_only()
+async def gamble(ctx, wager: str = "10"):
+    """Wager coin at the dice game (no cooldown)"""
+    try:
+        if wager.lower() in ["all", "max"]:
+            g, s, c, debt, _ = get_pouch(ctx.author.id, ctx)
+            wager_amount = c
+            wager_desc = "all thy copper"
+        else:
+            wager_amount = int(wager)
+            wager_desc = f"**{wager_amount}** copper"
+
+        if wager_amount <= 0:
+            return await ctx.send(embed=medieval_response(
+                "Thou must wager a positive amount of coin, good sir!",
+                success=False
+            ))
+
+        g, s, c, debt, _ = get_pouch(ctx.author.id, ctx)
+        if wager_amount > c:
+            return await ctx.send(embed=medieval_response(
+                "Thy purse is too light for such a wager!",
+                success=False
+            ))
+
+        player_roll = random.randint(1, 12)
+        house_roll = random.randint(1, 12)
+
+        if player_roll > house_roll:
+            outcome = "VICTORY! 🏆"
+            result_desc = f"Thy roll of **{player_roll}** bested the house's **{house_roll}**!"
+            add_coin(ctx.author.id, 0, 0, wager_amount, ctx)
+            color = "green"
+            win_lose = f"Thou gainest **{wager_amount}** copper!"
+        elif player_roll < house_roll:
+            outcome = "DEFEAT! 💀"
+            result_desc = f"The house's **{house_roll}** bested thy roll of **{player_roll}**!"
+            add_coin(ctx.author.id, 0, 0, -wager_amount, ctx)
+            color = "red"
+            win_lose = f"Thou losest **{wager_amount}** copper."
+        else:
+            outcome = "A STANDOFF! 🤝"
+            result_desc = f"Both rolled **{player_roll}**! A rare occurrence!"
+            color = "gold"
+            win_lose = "Thy coin is returned unto thee."
+
+        g, s, c, debt, _ = get_pouch(ctx.author.id, ctx)
+        if c < 0:
+            set_debt(ctx.author.id, -c)
+            add_coin(ctx.author.id, 0, 0, c, ctx)
+            win_lose += f"\n\n⚠️  Thou art now **{debt}** copper in debt to the Crown!"
+
+        embed = medieval_embed(
+            title=f"🎲  {outcome}",
+            description=f"**{result_desc}**\n\n{win_lose}",
+            color_name=color
+        )
+        embed.add_field(name="Thy Roll", value=f"**{player_roll}**", inline=True)
+        embed.add_field(name="House Roll", value=f"**{house_roll}**", inline=True)
+        embed.add_field(name="Wager", value=wager_desc, inline=False)
+
+    except ValueError:
+        embed = medieval_response(
+            "Prithee, enter a valid number, 'all', or 'max' for thy wager.",
+            success=False
+        )
+
+    await ctx.send(embed=embed)
+
+@bot.command(aliases=['machines', 'fortunewheel'])
+@commands.guild_only()
+async def slots(ctx):
+    """Try thy luck at the royal slots (no cooldown)"""
+    cost = 5
+    g, s, c, debt, _ = get_pouch(ctx.author.id, ctx)
+    if c < cost:
+        return await ctx.send(embed=medieval_response(
+            f"Thou needest {cost} copper pennies to play the royal slots!",
+            success=False
+        ))
+
+    add_coin(ctx.author.id, 0, 0, -cost, ctx)
+
+    symbols = ["🍒", "⭐", "🔔", "👑", "💎"]
+    slot1 = random.choice(symbols)
+    slot2 = random.choice(symbols)
+    slot3 = random.choice(symbols)
+
+    result = f"**[ {slot1} | {slot2} | {slot3} ]**"
+
+    if slot1 == slot2 == slot3:
+        if slot1 == "💎":
+            win = 200
+            msg = "**JACKPOT! DIAMONDS OF LEGEND!** 💎"
+        else:
+            win = 40
+            msg = "**THREE OF A KIND!**"
+    elif slot1 == slot2 or slot2 == slot3 or slot1 == slot3:
+        win = 10
+        msg = "**PAIR WIN!**"
+    else:
+        win = 0
+        msg = "**NO WIN**"
+
+    if win > 0:
+        add_coin(ctx.author.id, 0, 0, win, ctx)
+        color = "green"
+        result_msg = f"**{msg}**\n\nThou hast won **{win}** copper!"
+    else:
+        color = "red"
+        result_msg = f"**{msg}**\n\nThou hast lost **{cost}** copper."
+
+    embed = medieval_embed(
+        title="🎰  Royal Slot Machine",
+        description=f"**{result}**\n\n{result_msg}",
+        color_name=color
+    )
+
+    await ctx.send(embed=embed)
+
+@bot.command(aliases=['headsails', 'bet'])
+@commands.guild_only()
+async def coinflip(ctx, choice: str = "", wager: str = "10"):
+    """Heads or tails bet with fortune (no cooldown)"""
+    if choice.lower() not in ["heads", "tails", "h", "t"]:
+        embed = medieval_embed(
+            title="🪙  Royal Coin Flip",
+            description=f"**Usage:** `{PREFIX}coinflip <heads/tails> [wager]`\n\n**Examples:**\n`{PREFIX}coinflip heads 50`\n`{PREFIX}coinflip tails max`",
+            color_name="orange"
+        )
+        embed.set_footer(text="Heads bears the King's likeness, tails the Royal Crest")
+        return await ctx.send(embed=embed)
+
+    try:
+        if wager.lower() in ["all", "max"]:
+            g, s, c, debt, _ = get_pouch(ctx.author.id, ctx)
+            wager_amount = c
+            wager_desc = "all thy copper"
+        else:
+            wager_amount = int(wager)
+            wager_desc = f"**{wager_amount}** copper"
+
+        if wager_amount <= 0:
+            return await ctx.send(embed=medieval_response(
+                "A wager must be positive coin, good sirrah!",
+                success=False
+            ))
+
+        g, s, c, debt, _ = get_pouch(ctx.author.id, ctx)
+        if wager_amount > c:
+            return await ctx.send(embed=medieval_response(
+                "Thy purse jingles not with enough coin for this wager!",
+                success=False
+            ))
+
+        if choice.lower() in ["h", "heads"]:
+            player_choice = "heads"
+            choice_desc = "**Heads** (the King's likeness)"
+        else:
+            player_choice = "tails"
+            choice_desc = "**Tails** (the Royal Crest)"
+
+        result = random.choice(["heads", "tails"])
+        result_desc = "**Heads** (the King's likeness)" if result == "heads" else "**Tails** (the Royal Crest)"
+
+        if player_choice == result:
+            outcome = "VICTORY! 🏆"
+            result_text = f"Thou guessed correctly, noble sir!"
+            add_coin(ctx.author.id, 0, 0, wager_amount, ctx)
+            color = "green"
+            win_lose = f"Thou gainest **{wager_amount}** copper!"
+        else:
+            outcome = "DEFEAT! 💀"
+            result_text = f"Alas, thy guess was wrong!"
+            add_coin(ctx.author.id, 0, 0, -wager_amount, ctx)
+            color = "red"
+            win_lose = f"Thou losest **{wager_amount}** copper."
+
+        embed = medieval_embed(
+            title=f"🪙  {outcome}",
+            description=f"**{result_text}**\n\n{win_lose}",
+            color_name=color
+        )
+        embed.add_field(name="Thy Choice", value=choice_desc, inline=True)
+        embed.add_field(name="Coin Landed", value=result_desc, inline=True)
+        embed.add_field(name="Wager", value=wager_desc, inline=False)
+
+    except ValueError:
+        embed = medieval_response(
+            "Prithee, enter a valid number, 'all', or 'max' for thy wager.",
+            success=False
+        )
+
+    await ctx.send(embed=embed)
+
+@bot.command(aliases=['repay', 'settle'])
+@commands.guild_only()
+async def paydebt(ctx, amount: str = "all"):
+    """Repay debt to the Crown (no cooldown)"""
+    g, s, c, debt, _ = get_pouch(ctx.author.id, ctx)
+
+    if debt <= 0:
+        return await ctx.send(embed=medieval_response(
+            "Thou hast no debt to the Crown! Thy ledger is clean.",
+            success=True
+        ))
+
+    try:
+        if amount.lower() in ["all", "max"]:
+            pay_amount = min(debt, c)
         else:
             pay_amount = int(amount)
 
         if pay_amount <= 0:
-            await ctx.send(embed=create_medieval_embed(
-                "❌ Invalid Amount",
-                "Amount must be positive!",
-                "red"
+            return await ctx.send(embed=medieval_response(
+                "Thou must pay a positive amount to settle thy debt!",
+                success=False
             ))
-            return
 
-        if pay_amount > balance["copper"]:
-            await ctx.send(embed=create_medieval_embed(
-                "❌ Insufficient Funds",
-                f"Thou needest {pay_amount} copper but hast only {balance['copper']}!",
-                "red"
+        if pay_amount > c:
+            return await ctx.send(embed=medieval_response(
+                f"Thou hast only **{c}** copper, but wishest to pay **{pay_amount}**!",
+                success=False
             ))
-            return
 
-        pay_amount = min(pay_amount, balance["debt"])
+        if pay_amount > debt:
+            pay_amount = debt
 
-        # Pay debt
-        remove_coins(ctx.author.id, copper=pay_amount)
-        new_balance = update_user_balance(ctx.author.id)
+        add_coin(ctx.author.id, 0, 0, -pay_amount, ctx)
+        new_debt = debt - pay_amount
 
-        if new_balance["debt"] <= 0:
-            message = "**Debt fully settled!** Thou art free of obligation!"
+        if new_debt <= 0:
+            set_debt(ctx.author.id, 0)
+            message = f"Thy debt to the Crown is fully settled! Thou art free of obligation!"
             extra = "The royal scribe stamps thy ledger CLEAR."
         else:
+            set_debt(ctx.author.id, new_debt)
             message = f"Thou hast paid **{pay_amount}** copper toward thy debt!"
-            extra = f"Remaining debt: **{new_balance['debt']}** copper"
+            extra = f"Remaining debt: **{new_debt}** copper"
 
-        embed = create_medieval_embed(
-            "💰 Debt Payment",
-            f"{message}\n\n{extra}",
-            "green"
-        )
+        embed = medieval_response(message, success=True, extra=extra)
 
-        await ctx.send(embed=embed)
+        if new_debt <= 0:
+            for guild in bot.guilds:
+                member = guild.get_member(ctx.author.id)
+                if member:
+                    role = discord.utils.get(guild.roles, name=PRISON_ROLE_NAME)
+                    if role and role in member.roles:
+                        try:
+                            await member.remove_roles(role)
+                            market_chan_id = get_market_channel(guild.id)
+                            if market_chan_id:
+                                chan = guild.get_channel(market_chan_id)
+                                if chan:
+                                    await chan.send(
+                                        f"🏰  **Hear ye!** {member.display_name} hath settled all debts "
+                                        f"and is released from debtor's prison!"
+                                    )
+                        except discord.Forbidden:
+                            pass
 
     except ValueError:
-        await ctx.send(embed=create_medieval_embed(
-            "❌ Invalid Amount",
-            "Use a number or 'all' to pay thy debt.",
-            "red"
-        ))
+        embed = medieval_response(
+            "Prithee, enter a valid number or 'all' to pay thy debt.",
+            success=False
+        )
 
-# ========== BATTLE COMMANDS ==========
+    await ctx.send(embed=embed)
+
+@bot.command(aliases=['setmarkethall'])
+@commands.has_permissions(administrator=True)
+@commands.guild_only()
+async def setmarket(ctx, channel: discord.TextChannel):
+    """Set the market announcement hall"""
+    set_market_channel(ctx.guild.id, channel.id)
+    embed = medieval_response(
+        f"The royal market announcements shall now echo in {channel.mention}!",
+        success=True
+    )
+    await ctx.send(embed=embed)
+
+# ---------- BATTLE COMMANDS ----------
 @bot.command(name="setbroles")
 @commands.has_permissions(administrator=True)
 @commands.guild_only()
-async def setbroles(ctx, *roles: discord.Role):
+async def set_battle_roles_cmd(ctx, *roles: discord.Role):
     """Set which roles can participate in battles"""
     if not roles:
-        await ctx.send(embed=create_medieval_embed(
-            "❌ Missing Roles",
-            f"Usage: `{PREFIX}setbroles @King @Queen @Duke @Marquise @Count @Viscount @Baron`",
-            "red"
-        ))
-        return
+        embed = medieval_response(
+            "Prithee, specify the noble roles that may duel!",
+            success=False,
+            extra=f"Usage: `{PREFIX}setbroles @Knight @Lord @Baron`"
+        )
+        return await ctx.send(embed=embed)
 
     role_ids = [role.id for role in roles]
-    set_battle_roles(ctx.guild.id, role_ids)
+    set_battle_roles_db(ctx.guild.id, role_ids)
 
-    # Sort by hierarchy (position)
     sorted_roles = sorted(roles, key=lambda r: r.position, reverse=True)
     role_list = "\n".join([f"• **{role.name}**" for role in sorted_roles])
 
-    embed = create_medieval_embed(
-        "⚔️ Battle Roles Configured",
-        f"The following noble ranks may now engage in royal duels:\n\n{role_list}",
-        "battle"
+    embed = medieval_embed(
+        title="⚔️  Battle Roles Set",
+        description=f"The following noble ranks may now engage in royal duels:\n\n{role_list}",
+        color_name="battle"
     )
-
     embed.set_footer(text=f"Hierarchy: {sorted_roles[0].name} (highest) to {sorted_roles[-1].name} (lowest)")
+
     await ctx.send(embed=embed)
 
-@bot.command(name="challenge", aliases=["duel", "fight"])
+@bot.command(name="challenge", aliases=['duel', 'fight'])
 @commands.guild_only()
 async def challenge(ctx, opponent: discord.Member):
     """Challenge another noble to a duel"""
-    # Check if challenger can battle
-    if not can_user_battle(ctx.author, ctx.guild):
-        await ctx.send(embed=create_medieval_embed(
-            "❌ Not Authorized",
-            "Thou art not of noble rank to issue challenges!\nAsk an administrator to set battle roles with `!setbroles`",
-            "red"
-        ))
-        return
+    if not can_battle(ctx.author, ctx.guild):
+        embed = medieval_response(
+            "Thou art not of noble rank to issue challenges!",
+            success=False,
+            extra=f"Only those with battle roles may duel. Ask an administrator to use `{PREFIX}setbroles`"
+        )
+        return await ctx.send(embed=embed)
 
-    # Check if opponent can battle
-    if not can_user_battle(opponent, ctx.guild):
-        await ctx.send(embed=create_medieval_embed(
-            "❌ Invalid Opponent",
+    if not can_battle(opponent, ctx.guild):
+        embed = medieval_response(
             f"{opponent.display_name} is not of noble rank to accept challenges!",
-            "red"
-        ))
-        return
+            success=False
+        )
+        return await ctx.send(embed=embed)
 
-    # Check cooldown
-    cooldown = check_cooldown(ctx.author.id, "battle", timedelta(hours=1))
-    if cooldown:
-        minutes = int(cooldown.total_seconds() // 60)
-        seconds = int(cooldown.total_seconds() % 60)
-        await ctx.send(embed=create_medieval_embed(
-            "⏳ Cooldown Active",
-            f"Thou must rest from thy last duel! Return in **{minutes}** minutes and **{seconds}** seconds.",
-            "red"
+    cd = get_cooldown(ctx.author.id, "battle")
+    if cd and utcnow() - cd < timedelta(hours=1):
+        remain = timedelta(hours=1) - (utcnow() - cd)
+        m = remain.seconds // 60
+        s = remain.seconds % 60
+        return await ctx.send(embed=medieval_response(
+            f"Thou must rest from thy last duel! Return in **{m}** minutes and **{s}** seconds.",
+            success=False
         ))
-        return
 
-    # Basic checks
     if opponent.id == ctx.author.id:
-        await ctx.send(embed=create_medieval_embed(
-            "❌ Invalid Challenge",
+        return await ctx.send(embed=medieval_response(
             "Thou cannot challenge thyself! That would be madness!",
-            "red"
+            success=False
         ))
-        return
 
     if opponent.bot:
-        await ctx.send(embed=create_medieval_embed(
-            "❌ Invalid Challenge",
+        return await ctx.send(embed=medieval_response(
             "Thou cannot challenge automatons or spirits!",
-            "red"
+            success=False
         ))
-        return
 
-    # Get hierarchy info
     hierarchy = get_battle_hierarchy(ctx.guild)
-    challenger_rank = next(
-        (role for role in ctx.author.roles if role.id in get_battle_roles(ctx.guild.id)),
-        None
-    )
-    opponent_rank = next(
-        (role for role in opponent.roles if role.id in get_battle_roles(ctx.guild.id)),
-        None
-    )
+    challenger_rank = next((role for role in ctx.author.roles if role.id in get_battle_roles_db(ctx.guild.id)), None)
+    opponent_rank = next((role for role in opponent.roles if role.id in get_battle_roles_db(ctx.guild.id)), None)
 
-    # Create challenge embed
-    embed = create_medieval_embed(
-        "⚔️ Royal Challenge Issued! ⚔️",
-        f"**{ctx.author.display_name}** ({challenger_rank.name if challenger_rank else 'Noble'}) "
-        f"challenges **{opponent.display_name}** ({opponent_rank.name if opponent_rank else 'Noble'}) to a duel!\n\n"
-        "The challenged must accept within 60 seconds to proceed.",
-        "battle"
+    embed = medieval_embed(
+        title="⚔️  Royal Challenge Issued! ⚔️",
+        description=f"**{ctx.author.display_name}** ({challenger_rank.name if challenger_rank else 'Unknown'}) challenges **{opponent.display_name}** ({opponent_rank.name if opponent_rank else 'Unknown'}) to a duel!\n\n" +
+                   "The challenged must accept within 60 seconds to proceed.",
+        color_name="battle"
     )
 
     if hierarchy:
         embed.add_field(
-            name="🏰 Battle Hierarchy",
+            name="🏰  Battle Hierarchy",
             value="\n".join([f"• {role.name}" for role in hierarchy]),
             inline=False
         )
 
-    # Show item advantages
     challenger_items = get_inventory(ctx.author.id)
     opponent_items = get_inventory(opponent.id)
 
-    challenger_battle_items = sum(
-        1 for item in challenger_items
-        if item in MARKET_ITEMS and MARKET_ITEMS[item]["type"] in ["weapon", "armor", "magic"]
-    )
+    if challenger_items:
+        weapon_count = sum(1 for item in challenger_items if ROYAL_MARKET.get(item, {}).get("type") in ["weapon", "armor", "magic"])
+        embed.add_field(name="🗡️  Challenger's Arsenal", value=f"{weapon_count} battle items", inline=True)
 
-    opponent_battle_items = sum(
-        1 for item in opponent_items
-        if item in MARKET_ITEMS and MARKET_ITEMS[item]["type"] in ["weapon", "armor", "magic"]
-    )
-
-    embed.add_field(
-        name="🗡️ Challenger's Arsenal",
-        value=f"{challenger_battle_items} battle items",
-        inline=True
-    )
-
-    embed.add_field(
-        name="🛡️ Opponent's Arsenal",
-        value=f"{opponent_battle_items} battle items",
-        inline=True
-    )
+    if opponent_items:
+        weapon_count = sum(1 for item in opponent_items if ROYAL_MARKET.get(item, {}).get("type") in ["weapon", "armor", "magic"])
+        embed.add_field(name="🛡️  Opponent's Arsenal", value=f"{weapon_count} battle items", inline=True)
 
     embed.set_footer(text=f"{opponent.display_name}, react with ✅ to accept or ❌ to decline")
 
-    # Send challenge
     challenge_msg = await ctx.send(embed=embed)
-
-    # Add reactions
     await challenge_msg.add_reaction("✅")
     await challenge_msg.add_reaction("❌")
 
-    # Wait for response
     def check(reaction, user):
-        return (
-            user == opponent and
-            str(reaction.emoji) in ["✅", "❌"] and
-            reaction.message.id == challenge_msg.id
-        )
+        return user == opponent and str(reaction.emoji) in ["✅", "❌"] and reaction.message.id == challenge_msg.id
 
     try:
-        reaction, user = await bot.wait_for("reaction_add", timeout=60.0, check=check)
+        reaction, user = await bot.wait_for('reaction_add', timeout=60.0, check=check)
 
         if str(reaction.emoji) == "❌":
-            # Challenge declined
-            embed = create_medieval_embed(
-                "⚔️ Challenge Declined",
-                f"**{opponent.display_name}** hath declined the duel!\n\n"
-                f"**{ctx.author.display_name}** must wait for another challenger.",
-                "red"
+            embed = medieval_embed(
+                title="⚔️  Challenge Declined",
+                description=f"**{opponent.display_name}** hath declined the duel!\n\n" +
+                           f"**{ctx.author.display_name}** must wait for another challenger.",
+                color_name="red"
             )
             await challenge_msg.edit(embed=embed)
             await challenge_msg.clear_reactions()
             return
 
-        # Challenge accepted - clear reactions
         await challenge_msg.clear_reactions()
 
-        # Create battle
-        battle = Battle(ctx.author, opponent, ctx)
-
-        # Randomly decide who goes first (50/50 chance)
+        battle = BattleStatus(ctx.author, opponent)
+        await apply_item_effects(ctx.author, opponent, battle)
         battle.turn = random.randint(0, 1)
 
-        # Create battle view for first player
-        first_player_id = battle.challenger.id if battle.turn == 0 else battle.opponent.id
-        first_player = battle.challenger if battle.turn == 0 else battle.opponent
+        view = BattleView(battle, ctx)
+        embed = view.get_battle_embed()
 
-        view = BattleView(battle, first_player_id)
-
-        # Create battle embed
-        embed = create_medieval_embed(
-            "⚔️ Royal Duel Begins! ⚔️",
-            f"**{first_player.display_name}** goes first!\n\n{battle.get_status()}",
-            "battle"
-        )
-
-        embed.set_footer(text="Choose an action below! • Turn expires in 60 seconds")
-
-        # Send battle message
         battle_msg = await ctx.send(embed=embed, view=view)
-        battle.message = battle_msg
-
-        # Set cooldown for challenger
         set_cooldown(ctx.author.id, "battle")
 
     except asyncio.TimeoutError:
-        # Challenge expired
-        embed = create_medieval_embed(
-            "⚔️ Challenge Expired",
-            f"**{opponent.display_name}** did not respond in time.\n\n"
-            f"The challenge from **{ctx.author.display_name}** hath expired.",
-            "orange"
+        embed = medieval_embed(
+            title="⚔️  Challenge Expired",
+            description=f"**{opponent.display_name}** did not respond in time.\n\n" +
+                       f"The challenge from **{ctx.author.display_name}** hath expired.",
+            color_name="orange"
         )
         await challenge_msg.edit(embed=embed)
         await challenge_msg.clear_reactions()
 
-@bot.command(name="battlestats", aliases=["bstats", "duelstats"])
+@bot.command(name="battlestats", aliases=['bstats', 'duelstats'])
 @commands.guild_only()
-async def battlestats(ctx, member: discord.Member = None):
+async def battle_stats(ctx, member: discord.Member = None):
     """Check battle statistics"""
-    target = member or ctx.author
+    member = member or ctx.author
 
-    # Check if target can battle
-    if not can_user_battle(target, ctx.guild):
-        await ctx.send(embed=create_medieval_embed(
-            "❌ Not a Warrior",
-            f"{target.display_name} is not of noble rank to participate in battles!",
-            "red"
-        ))
-        return
+    if not can_battle(member, ctx.guild):
+        embed = medieval_response(
+            f"{member.display_name} is not of noble rank to participate in battles!",
+            success=False
+        )
+        return await ctx.send(embed=embed)
 
-    stats = get_battle_stats(target.id)
+    stats = get_battle_stats(member.id)
+    battle_role = next((role for role in member.roles if role.id in get_battle_roles_db(ctx.guild.id)), None)
+    rank_name = battle_role.name if battle_role else "Unknown"
 
-    # Get battle role
-    battle_role = next(
-        (role for role in target.roles if role.id in get_battle_roles(ctx.guild.id)),
-        None
-    )
-
-    # Determine status
-    if stats["total_fights"] == 0:
-        status = "🛡️ Untested"
-    elif stats["win_rate"] >= 80:
-        status = "🌟 Legendary Warrior"
-    elif stats["win_rate"] >= 60:
-        status = "⚔️ Master Duelist"
-    elif stats["win_rate"] >= 40:
-        status = "🛡️ Skilled Fighter"
-    elif stats["win_rate"] >= 20:
-        status = "🎯 Novice Combatant"
-    else:
-        status = "🛠️ Training Needed"
-
-    embed = create_medieval_embed(
-        f"⚔️ Battle Record of {target.display_name}",
-        f"**Rank:** {battle_role.name if battle_role else 'Noble'}\n**Status:** {status}",
-        "battle"
+    embed = medieval_embed(
+        title=f"⚔️  Battle Record of {member.display_name}",
+        description=f"**Rank:** {rank_name}\n**Status:** {'🏆 Victorious' if stats['wins'] > stats['losses'] else '⚔️ Seasoned' if stats['duels_fought'] > 0 else '🛡️ Untested'}",
+        color_name="battle"
     )
 
     embed.add_field(name="🏆 Victories", value=f"**{stats['wins']}**", inline=True)
     embed.add_field(name="🏳️ Defeats", value=f"**{stats['losses']}**", inline=True)
-    embed.add_field(name="🤝 Draws", value=f"**{stats['draws']}**", inline=True)
-
     embed.add_field(name="📊 Win Rate", value=f"**{stats['win_rate']}%**", inline=True)
+
     embed.add_field(name="⚔️ Duels Fought", value=f"**{stats['duels_fought']}**", inline=True)
     embed.add_field(name="💥 Total Damage", value=f"**{stats['total_damage']}**", inline=True)
+    embed.add_field(name="⚡ Avg Damage", value=f"**{stats['avg_damage']}**", inline=True)
 
-    embed.add_field(name="⚡ Avg Damage/Duel", value=f"**{stats['avg_damage']}**", inline=True)
+    if stats['duels_fought'] > 0:
+        if stats['win_rate'] >= 80:
+            rating = "🌟 Legendary Warrior"
+        elif stats['win_rate'] >= 60:
+            rating = "⚔️ Master Duelist"
+        elif stats['win_rate'] >= 40:
+            rating = "🛡️ Skilled Fighter"
+        elif stats['win_rate'] >= 20:
+            rating = "🎯 Novice Combatant"
+        else:
+            rating = "🛠️ Training Needed"
 
-    # Show equipped battle items
-    inventory = get_inventory(target.id)
-    battle_items = {
-        k: v for k, v in inventory.items()
-        if k in MARKET_ITEMS and MARKET_ITEMS[k]["type"] in ["weapon", "armor", "magic", "potion"]
-    }
+        embed.add_field(name="🏅 Skill Rating", value=rating, inline=False)
+
+    inventory = get_inventory(member.id)
+    battle_items = {k:v for k,v in inventory.items()
+                   if k in ROYAL_MARKET and ROYAL_MARKET[k].get("type") in ["weapon", "armor", "magic", "potion"]}
 
     if battle_items:
-        item_list = "\n".join([
-            f"• {MARKET_ITEMS[k]['name']} (x{v})"
-            for k, v in battle_items.items()
-        ])
-        embed.add_field(
-            name="🗡️ Battle Arsenal",
-            value=item_list[:500] + ("..." if len(item_list) > 500 else ""),
-            inline=False
-        )
+        item_list = "\n".join([f"• {k.replace('_', ' ').title()} (x{v})" for k,v in battle_items.items()])
+        embed.add_field(name="🗡️  Battle Arsenal", value=item_list[:500] + ("..." if len(item_list) > 500 else ""), inline=False)
 
     embed.set_footer(text=f"Use {PREFIX}challenge @noble to issue a duel")
+
     await ctx.send(embed=embed)
 
-@bot.command(name="battlehierarchy", aliases=["bhierarchy", "ranks"])
+@bot.command(name="battlehierarchy", aliases=['bhierarchy', 'ranks'])
 @commands.guild_only()
-async def battlehierarchy(ctx):
+async def battle_hierarchy(ctx):
     """Show the battle hierarchy"""
     hierarchy = get_battle_hierarchy(ctx.guild)
 
     if not hierarchy:
-        await ctx.send(embed=create_medieval_embed(
-            "❌ No Battle Roles",
-            "No battle roles have been set!\n"
-            f"An administrator must use `{PREFIX}setbroles` to establish the noble ranks.",
-            "red"
-        ))
-        return
+        embed = medieval_response(
+            "No battle roles have been set!",
+            success=False,
+            extra=f"An administrator must use `{PREFIX}setbroles` to establish the noble ranks."
+        )
+        return await ctx.send(embed=embed)
 
-    embed = create_medieval_embed(
-        "🏰 Royal Battle Hierarchy",
-        "The noble ranks from highest to lowest authority:\n",
-        "battle"
+    embed = medieval_embed(
+        title="🏰  Royal Battle Hierarchy",
+        description="The noble ranks from highest to lowest authority:\n",
+        color_name="battle"
     )
 
     for i, role in enumerate(hierarchy, 1):
-        # Count members with this role who can battle
-        members_with_role = [
-            member for member in ctx.guild.members
-            if role in member.roles and can_user_battle(member, ctx.guild)
-        ]
+        members_with_role = [m for m in ctx.guild.members if role in m.roles and can_battle(m, ctx.guild)]
 
-        # Get top duelist in this rank
         top_duelist = None
         top_wins = 0
-
         for member in members_with_role:
             stats = get_battle_stats(member.id)
-            if stats["wins"] > top_wins:
-                top_wins = stats["wins"]
+            if stats['wins'] > top_wins:
+                top_wins = stats['wins']
                 top_duelist = member
 
         rank_info = f"**{i}. {role.name}**\n"
-        rank_info += f"Members: **{len(members_with_role)}**\n"
-
+        rank_info += f"Members: {len(members_with_role)}\n"
         if top_duelist and top_wins > 0:
-            rank_info += f"Champion: **{top_duelist.display_name}** ({top_wins} wins)\n"
+            rank_info += f"Champion: {top_duelist.display_name} ({top_wins} wins)\n"
 
-        embed.add_field(
-            name=f"🎖️ {role.name}",
-            value=rank_info,
-            inline=False
-        )
+        embed.add_field(name=f"🎖️  {role.name}", value=rank_info, inline=False)
 
-    embed.set_footer(text="Only these noble ranks may issue and accept challenges")
+    embed.set_footer(text=f"Only these noble ranks may issue and accept challenges")
+
     await ctx.send(embed=embed)
 
-@bot.command(name="battlehelp")
+@bot.command(name="battlehelp", aliases=['duelhelp'])
 @commands.guild_only()
-async def battlehelp(ctx):
-    """Display battle system help"""
-    embed = create_medieval_embed(
-        "⚔️ Royal Battle System",
-        "**Hark!** Here be the commands for honorable duels:\n",
-        "battle"
+async def battle_help(ctx):
+    """Display battle system commands"""
+    cmds = {
+        "setbroles": "Set which noble roles can battle (Admin only)",
+        "challenge": "Challenge another noble to a duel",
+        "battlestats": "Check thine or another's battle statistics",
+        "battlehierarchy": "View the noble battle hierarchy"
+    }
+
+    embed = medieval_embed(
+        title="⚔️  Royal Battle System",
+        description="**Hark!** Here be the commands for honorable duels:\n",
+        color_name="battle"
     )
 
-    commands_list = [
-        (f"{PREFIX}setbroles", "Set which noble roles can battle (Admin only)"),
-        (f"{PREFIX}challenge @user", "Challenge another noble to a duel"),
-        (f"{PREFIX}battlestats [@user]", "Check thine or another's battle statistics"),
-        (f"{PREFIX}battlehierarchy", "View the noble battle hierarchy"),
-        (f"{PREFIX}market", "Browse wares that can aid thee in battle"),
-        (f"{PREFIX}buy <item>", "Purchase weapons, armor, and potions for battle")
-    ]
-
-    for cmd, desc in commands_list:
-        embed.add_field(name=f"**{cmd}**", value=f"*{desc}*", inline=False)
+    for name, desc in cmds.items():
+        embed.add_field(name=f"**{PREFIX}{name}**", value=f"*{desc}*", inline=False)
 
     embed.add_field(
-        name="🗡️ Battle Actions:",
-        value=(
-            "• **Thrust**: High damage (70% hit chance)\n"
-            "• **Slash**: Medium damage (80% hit chance)\n"
-            "• **Block**: Boost defense for next turn\n"
-            "• **Dodge**: Avoid next attack\n"
-            "• **Heal**: Use healing potion (requires item)\n"
-            "• **Flee**: Attempt to escape (50% chance)"
-        ),
+        name="🗡️  Battle Actions:",
+        value="• **Thrust**: High damage (70% hit)\n• **Slash**: Medium damage (80% hit)\n• **Block**: Boost defense\n• **Dodge**: Avoid next attack\n• **Heal**: Use potion (requires item)\n• **Flee**: Attempt escape (50% chance)",
         inline=False
     )
 
     embed.add_field(
-        name="🏆 Battle Rules:",
-        value=(
-            "• Only nobles with battle roles may duel\n"
-            "• 1 hour cooldown between challenges\n"
-            "• Winner claims 20% of loser's copper\n"
-            "• Items from market affect battle performance\n"
-            "• Hierarchy determines social standing"
-        ),
+        name="🏆  Battle Rules:",
+        value="• Only nobles with battle roles may duel\n• 1 hour cooldown between challenges\n• Winner claims 20% of loser's copper\n• Items from market affect battle",
         inline=False
     )
 
-    embed.set_footer(text="Prove thy worth in honorable combat!")
+    embed.set_footer(text=f"Prove thy worth in honorable combat!")
+
     await ctx.send(embed=embed)
 
-# ========== ADMIN COMMANDS ==========
-@bot.command(name="setmarket")
-@commands.has_permissions(administrator=True)
-@commands.guild_only()
-async def setmarket(ctx, channel: discord.TextChannel):
-    """Set the market announcement channel"""
-    with sqlite3.connect(DB_NAME) as db:
-        db.execute("""
-            INSERT OR REPLACE INTO guild_config (guild_id, market_channel)
-            VALUES (?, ?)
-        """, (ctx.guild.id, channel.id))
-        db.commit()
+# ---------- ON READY ----------
+@bot.event
+async def on_ready():
+    print(f'🏪  Royal Market Bot hath awakened as {bot.user} (ID: {bot.user.id})')
+    print('💰  Ready to manage the kingdom\'s economy!')
+    print('⚔️  Battle system initialized for noble duels!')
+    print('⚖️  Debt collectors armed with quills!')
+    print('⏰  Separate cooldowns: Labour (1h), Daily (24h), Battle (1h), Gambling (none)')
+    print('🎖️  Battle hierarchy system ready for noble challenges!')
+    print('------')
+    if not levy_debt_interest.is_running():
+        levy_debt_interest.start()
 
-    await ctx.send(embed=create_medieval_embed(
-        "✅ Market Channel Set",
-        f"The royal market announcements shall now echo in {channel.mention}!",
-        "green"
-    ))
-
-# ========== ERROR HANDLING ==========
+# ---------- ERROR HANDLER ----------
 @bot.event
 async def on_command_error(ctx, error):
-    """Handle command errors gracefully"""
     if isinstance(error, commands.CommandNotFound):
         return
 
     error_messages = {
-        commands.MissingPermissions: "🚫 Thou lacketh the necessary permissions for this command!",
-        commands.NoPrivateMessage: "⚠️ This command may only be used within the royal court (server)!",
-        commands.MissingRequiredArgument: f"❌ Thou hast forgotten a required argument! Use `{PREFIX}help` for guidance.",
-        commands.BadArgument: "❌ Invalid argument provided! Check thy command and try again.",
-        commands.MemberNotFound: "❌ I could not find that soul in our realm!",
-        commands.ChannelNotFound: "❌ I know not of that hall in our castle!",
-        commands.RoleNotFound: "❌ That noble rank doth not exist in our kingdom!",
+        commands.BadArgument: {
+            "default": "Thy argument is flawed, good sir. Check thy command usage."
+        },
+        commands.MissingPermissions: "🚫  Thou lacketh the merchant's seal for this command!",
+        commands.NoPrivateMessage: "⚠️  Market commands may not be used in private chambers!",
+        commands.MissingRequiredArgument: {
+            "default": "Thou hast forgotten a required argument!"
+        }
     }
 
-    for error_type, message in error_messages.items():
-        if isinstance(error, error_type):
-            await ctx.send(embed=create_medieval_embed(
-                "Command Error",
-                message,
-                "red"
-            ))
-            return
+    error_msg = None
+    error_type = type(error)
 
-    # Generic error
-    print(f"Unhandled error: {type(error).__name__}: {error}")
-    await ctx.send(embed=create_medieval_embed(
-        "An Error Occurred",
-        "A mishap hath befallen the royal merchants! They shall be informed.",
-        "red"
-    ))
+    if error_type in error_messages:
+        if error_type == commands.BadArgument:
+            error_msg = error_messages[commands.BadArgument]["default"]
+        elif error_type == commands.MissingRequiredArgument:
+            error_msg = error_messages[commands.MissingRequiredArgument]["default"]
+        else:
+            error_msg = error_messages[error_type]
 
-# ========== WEB SERVER FOR RENDER.COM ==========
-async def health_check(request):
-    """Health check endpoint for Render.com"""
-    return web.Response(text="🤖 Royal Market Bot is alive and well!")
+    if error_msg:
+        embed = medieval_response(error_msg, success=False)
+        await ctx.send(embed=embed)
+    else:
+        embed = medieval_response(
+            "An ill omen befell the royal merchants! They have been informed.",
+            success=False
+        )
+        await ctx.send(embed=embed)
+        print("🏪  Unhandled error:", type(error).__name__, error)
+        traceback.print_exc()
 
-def run_web_server():
-    """Run a simple web server for Render.com health checks"""
-    app = web.Application()
-    app.router.add_get('/', health_check)
-    app.router.add_get('/health', health_check)
+# ---------- KEEP ALIVE FOR RENDER ----------
+from flask import Flask
+from threading import Thread
 
-    async def start_server():
-        runner = web.AppRunner(app)
-        await runner.setup()
-        site = web.TCPSite(runner, '0.0.0.0', PORT)
-        await site.start()
-        print(f"🌐 Web server running on port {PORT}")
+app = Flask('')
 
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    loop.run_until_complete(start_server())
-    loop.run_forever()
+@app.route('/')
+def home():
+    return "Royal Market Bot is alive! ⚔️💰"
 
-# ========== BOT EVENTS ==========
-@bot.event
-async def on_ready():
-    """Called when bot is ready"""
-    print(f'✅ Bot logged in as {bot.user.name}')
-    print(f'📊 Serving {len(bot.guilds)} guild(s)')
-    print(f'💰 Economy system ready')
-    print(f'⚔️  Battle system ready')
-    print(f'🏪 Marketplace ready with {len(MARKET_ITEMS)} items')
-    print('────────────────────────────────────')
+def run():
+    app.run(host='0.0.0.0', port=8080)
 
-    # Start background tasks
-    if not daily_debt_interest.is_running():
-        daily_debt_interest.start()
-        print('✅ Daily debt interest task started')
+def keep_alive():
+    t = Thread(target=run)
+    t.start()
 
-# ========== MAIN ENTRY POINT ==========
+# ---------- RUN ----------
 if __name__ == "__main__":
-    # Initialize database
-    print("🚀 Initializing Royal Market Bot...")
     init_db()
-
-    # Start web server in separate thread for Render.com
-    print(f"🌐 Starting web server on port {PORT}...")
-    web_thread = threading.Thread(target=run_web_server, daemon=True)
-    web_thread.start()
-
+    print("🏪  Initializing Royal Market Economy Bot with Battle System...")
+    print("💰  Loading coin purses and ledgers...")
+    print("⚔️  Initializing noble duel system...")
+    print("🎖️  Setting up battle hierarchy...")
+    print("🏰  Stocking the marketplace with fine wares...")
+    print("⚖️  Preparing debt collection systems...")
+    print("🎰  Setting up games of chance...")
+    
+    # Start keep-alive server for Render
+    keep_alive()
+    
     # Run the bot
-    print("🤖 Starting Discord bot...")
-    bot.run(TOKEN)
+    try:
+        bot.run(TOKEN)
+    except Exception as e:
+        print(f"Error starting bot: {e}")
+        traceback.print_exc()
